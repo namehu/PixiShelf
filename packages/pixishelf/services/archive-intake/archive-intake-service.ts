@@ -16,6 +16,7 @@ import { Prisma, type PrismaClient, lockCreatorCatalog } from '@pixishelf/db'
 import { ArchiveIntakeStatus } from '@prisma/client'
 import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
+import { canManuallyRetryIntakeFailure } from '@/lib/archive-intake-retry'
 import { measureArchiveReadPhase } from '@/lib/archive-read-timing'
 import {
   archiveRequestFingerprint,
@@ -928,8 +929,7 @@ async function retryIntakeItem(
   if (!['FAILED', 'CANCELLED', 'STALE'].includes(retryStatus)) {
     return { result: 'SKIPPED', code: 'INVALID_STATE', message: `状态 ${item.status} 不允许重试` }
   }
-  // 远端不存在只停止自动重试；管理员确认来源恢复后仍可人工重新解析。
-  if (retryStatus === 'FAILED' && item.retryable !== true && item.errorCode !== 'REMOTE_NOT_FOUND') {
+  if (retryStatus === 'FAILED' && !canManuallyRetryIntakeFailure(item)) {
     return {
       result: 'SKIPPED',
       code: 'PERMANENT_FAILURE',

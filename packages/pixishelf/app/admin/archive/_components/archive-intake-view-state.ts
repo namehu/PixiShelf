@@ -1,3 +1,5 @@
+import { canManuallyRetryIntakeFailure } from '@/lib/archive-intake-retry'
+
 export type ArchiveIntakeStatus =
   | 'QUEUED'
   | 'RESOLVING'
@@ -130,10 +132,7 @@ export function archiveIntakeStatusLabel(item: ArchiveIntakeSelectionItem): stri
 
 export function isRetryableIntakeItem(item: ArchiveIntakeSelectionItem): boolean {
   if (item.sourceIntentValid === false) return false
-  return (
-    RETRYABLE_STATUSES.has(item.status) ||
-    (item.status === 'FAILED' && (item.retryable === true || item.errorCode === 'REMOTE_NOT_FOUND'))
-  )
+  return RETRYABLE_STATUSES.has(item.status) || (item.status === 'FAILED' && canManuallyRetryIntakeFailure(item))
 }
 
 export function isDefaultSelectedIntakeItem(item: ArchiveIntakeSelectionItem): boolean {

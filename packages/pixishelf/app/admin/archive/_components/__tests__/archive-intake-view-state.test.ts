@@ -101,13 +101,13 @@ https://e-hentai.org/s/page/123-1
     expect(items.map(archiveIntakeStatusLabel)).toEqual(['正在处理归档', '待确认更新', '已跳过', '待确认下载'])
   })
 
-  it('keeps remote-not-found failures selectable for bulk manual retry', () => {
+  it.each(['REMOTE_NOT_FOUND', 'REMOTE_RESPONSE_INVALID'])('allows bulk retry for %s', (errorCode) => {
     const item: ArchiveIntakeSelectionItem = {
       id: 'missing',
       status: 'FAILED',
       resolutionKind: null,
       retryable: false,
-      errorCode: 'REMOTE_NOT_FOUND'
+      errorCode
     }
     const selection = { ...emptySelection(), selectedIds: new Set([item.id]) }
     const state = reconcileArchiveIntakeSelection([item], selection)

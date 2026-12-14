@@ -30,7 +30,7 @@ describe('archive intake retry actions', () => {
     expect(onReplace).toHaveBeenCalledWith('item-79')
   })
 
-  it('allows a manual retry of a remote-not-found failure', () => {
+  it.each(['REMOTE_NOT_FOUND', 'REMOTE_RESPONSE_INVALID'])('allows direct retry for %s', (errorCode) => {
     const onRetry = vi.fn()
     render(
       <ArchiveIntakeRetryActions
@@ -39,7 +39,7 @@ describe('archive intake retry actions', () => {
           status: 'FAILED',
           resolutionKind: null,
           retryable: false,
-          errorCode: 'REMOTE_NOT_FOUND'
+          errorCode
         }}
         actionPending={false}
         retrying={false}

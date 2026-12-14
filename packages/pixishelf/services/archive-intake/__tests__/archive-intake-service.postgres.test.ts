@@ -48,7 +48,7 @@ describePostgres('archive intake PostgreSQL transactions', () => {
     vi.unstubAllEnvs()
   })
   afterAll(async () => disconnectDatabase(database))
-  it('requeues an old remote-not-found failure once and preserves its download choices', async () => {
+  it.each(['REMOTE_NOT_FOUND', 'REMOTE_RESPONSE_INVALID'])('requeues %s once, keeping options', async (errorCode) => {
     const submission = await createArchiveIntakeSubmission(
       {
         idempotencyKey: `${suitePrefix}-missing`,
@@ -65,7 +65,7 @@ describePostgres('archive intake PostgreSQL transactions', () => {
       data: {
         status: 'FAILED',
         retryable: false,
-        errorCode: 'REMOTE_NOT_FOUND',
+        errorCode,
         errorStage: 'MEDIA_REQUEST',
         attempts: 1,
         finishedAt: new Date()
