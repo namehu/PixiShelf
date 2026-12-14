@@ -5,6 +5,7 @@ last-verified: 2026-10-22
 sources:
   - build/docker-compose.dev.yml
   - build/docker-compose.deploy.yml
+  - build/docker-compose.imgproxy-user.yml
   - build/entrypoint.sh
   - scripts/update-production.sh
   - packages/pixishelf-worker/src/production-capabilities.ts
@@ -13,6 +14,8 @@ sources:
 # 部署基线
 
 本文是当前部署操作入口；`current` 表示已核对仓库配置，不表示某个生产实例已升级。首次跨越历史迁移边界时，先读[专项升级门禁](./runbooks/schema-and-capability-upgrades.md)，不能直接执行日常升级脚本。
+
+> **飞牛 NAS + Traefik**：请先看[单文件部署与图片鉴权手册](./runbooks/fnos-traefik.md)。下表和命令使用仓库通用模板，不要用它覆盖 NAS 的实际 Compose。
 
 ## 当前拓扑与配置
 
@@ -55,6 +58,19 @@ Worker 自检失败消息包含检查耗时、超时配置、子进程退出码�
 反向代理须允许 `/api/jobs/events` 长连接、禁用响应缓冲/转换并放行心跳。开发启动只遵循根 [README](../../README.md#本地开发)，不要从仓库根运行 `pnpm dev`。
 
 归档下载通道版本还必须确认旧 Worker 的操作系统进程已经退出，才能启动新 Worker；旧执行器会覆盖共享文件，不允许混跑。先执行 enum 与结构两条 migration，再核验三通道 READY 和包含 ARCHIVE_DOWNLOAD/PUBLISH 的完整 capability。兼容与文件恢复详见[归档生命周期](../features/archive-lifecycle.md#下载通道升级与恢复)。
+
+### ImgProxy 读取身份
+
+2026-12-14 局部核验：下载已完成但缩略图返回 500 时，先比对当前修订、封存清单、逐图大小和 SHA-256。若 ImgProxy 日志显示打开文件时 `permission denied`，应在容器内分别用默认身份和候选身份实际打开同一张失败图和正常图。NAS 的扩展 ACL 不一定体现在 `ls -l` 中。文件完整时不要删除作品或重新下载。
+
+仅在[网络与可读范围](../security/access-control.md#服务网络和存储矩阵)已核验、候选非 root `UID:GID` 能读原媒体和派生媒体、已保存实际 Compose、环境文件及镜像 ID 后，才在实例环境文件中设置 `PIXISHELF_IMGPROXY_USER` 并叠加覆盖文件。单独设置变量不会改变默认部署。以下以仓库路径为例；现场须沿用原项目名、实际主配置与原镜像，不能用模板替换线上配置。
+
+```bash
+docker compose --env-file build/.env -f build/docker-compose.deploy.yml -f build/docker-compose.imgproxy-user.yml config --quiet
+docker compose --env-file build/.env -f build/docker-compose.deploy.yml -f build/docker-compose.imgproxy-user.yml up -d --no-deps --pull never --force-recreate imgproxy
+```
+
+核对运行身份、两个挂载仍为 `ro`、来源白名单不变，复测异常页、正常页和派生封面在直连及受保护入口均返回正确图片。异常时去掉第二个 `-f`，用原配置和原镜像仅重建 `imgproxy` 回退。后续重建仍须带覆盖文件；只接受单份 Compose 的管理工具应将同一 `user` 字段持久化到实际 `imgproxy` 服务。此操作不需要迁移数据库、改写媒体或重启 Worker。
 
 ## 标准发布
 

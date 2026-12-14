@@ -9,6 +9,7 @@ sources:
   - packages/pixishelf/server/trpc.ts
   - packages/pixishelf/app/api
   - build/docker-compose.deploy.yml
+  - build/docker-compose.imgproxy-user.yml
 ---
 
 # 权限与接口边界
@@ -100,6 +101,10 @@ Flutter 默认仅接受可信 HTTPS 根地址，API 请求拒绝重定向；原�
 | ImgProxy   | 默认宿主机 5431                 | 无            | ro                 | ro       | 无         |
 
 ImgProxy 仅允许 `local:///media/` 和 `local:///derived-media/`，Compose 没有签名 Key/Salt；难猜路径不构成授权。它与 PostgreSQL 的宿主机端口必须限制在受信网络或等效保护路径。不要把私有原媒体放进 matcher 排除的静态目录。
+
+2026-12-14 局部核验：可选的 [ImgProxy 读取身份覆盖](../operations/deployment.md#imgproxy-读取身份)只修改进程用户。只读挂载不能限制**可读范围**：换成媒体所有者可能让两个挂载内原先不可读的私有内容（包括暂存目录）也可读。优先选最小权限的非 root 身份，核验宿主机端口和反向代理均受保护后才能启用；不要用 root、特权容器、放宽来源或全盘开放权限来解决拒读。
+
+若实例使用 Traefik 保护图片入口，勿发布直连宿主机端口；只允许受信容器接入共享网络，内部 ImgProxy 本身仍不校验会话。先执行 ForwardAuth，再剥离传给图片服务的凭据。转发鉴权只判断 HTTP 状态：使用 `/api/auth/get-session` 的前提是当前 App 代理对无效会话返回 401，而非 200 加空正文。变更路由、代理、容器名或升级认证组件时必须用匿名与已登录请求复验；若匿名可读立即停止放行。每张图都会增加一次会话请求，批量加载时需观察 App 限流。此为实例部署选项，不是仓库默认行为。见[飞牛 NAS 验收步骤](../operations/runbooks/fnos-traefik.md#升级换盘或重建后的验收)。
 
 三个 Worker lane 共用同一数据库凭据与读写挂载，属于调度/capability 边界，不是操作系统权限隔离。解析 Executor 不写媒体，下载仅写隔离的 generation staging；发布/回收/恢复/清理在 writer lane 进行；所有文件操作仍须校验根目录、符号链接与文件类型。App 默认 ro 与部分上传/替换写入口存在部署配置差异，需显式允许写挂载才能执行，不能误称默认只读覆盖所有部署。
 

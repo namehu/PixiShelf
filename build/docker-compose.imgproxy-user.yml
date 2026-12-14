@@ -1,0 +1,4 @@
+# 仅供已验证非 root 读取身份的 NAS 实例叠加使用；继承主配置的两个只读挂载。
+services:
+  imgproxy:
+    user: '${PIXISHELF_IMGPROXY_USER:?Set a verified non-root UID:GID for ImgProxy}'
