@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   backgroundDiagnosticItemsInputSchema,
   backgroundDiagnosticReportsInputSchema,
@@ -77,6 +77,11 @@ function harness() {
   }
 }
 describe('background failure diagnostics', () => {
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now.getTime())
+    return () => clock.mockRestore()
+  })
+
   it('validates limits, report identity and bounded cursors', () => {
     expect(backgroundDiagnosticReportsInputSchema.parse({ jobId: 'job' }).limit).toBe(50)
     for (const patch of [{ limit: 101 }, { reportId: 'bad' }, { cursor: '-1' }, { cursor: '9223372036854775808' }]) {
