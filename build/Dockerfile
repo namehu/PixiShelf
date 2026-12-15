@@ -114,6 +114,9 @@ RUN mkdir -p /app/node_modules/@prisma \
     && test -n "$prisma_client" \
     && ln -s "$prisma_client" /app/node_modules/@prisma/client
 
+# 可选的独立图片鉴权进程；覆盖入口启动，不走 App 迁移脚本。
+COPY --chown=nextjs:nodejs build/media-auth/server.mjs /app/media-auth.mjs
+
 # 切换用户
 USER nextjs
 

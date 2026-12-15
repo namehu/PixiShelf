@@ -36,6 +36,27 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     return new NextResponse('Too Many Requests', { status: 429 })
   }
 
+  // Handled only here, so a request that skips the proxy cannot get a successful auth response.
+  if (pathname === '/api/internal/media-session') {
+    const responseHeaders = { 'Cache-Control': 'no-store' }
+    if (request.method !== 'GET') {
+      return new NextResponse(null, { status: 405, headers: { ...responseHeaders, Allow: 'GET' } })
+    }
+
+    const cookie = request.headers.get('cookie')
+    try {
+      const session = cookie
+        ? await auth.api.getSession({
+            headers: new Headers({ cookie }),
+            query: { disableCookieCache: true, disableRefresh: true }
+          })
+        : null
+      return new NextResponse(null, { status: session ? 204 : 401, headers: responseHeaders })
+    } catch {
+      return new NextResponse(null, { status: 503, headers: responseHeaders })
+    }
+  }
+
   // The mobile transport is deliberately separate from browser Cookie authentication.
   if (isMobileApiPath(pathname)) {
     if (isMobileLoginRequest(pathname, request.method)) return NextResponse.next()

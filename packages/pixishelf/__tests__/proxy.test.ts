@@ -97,3 +97,83 @@ describe('proxy authorization boundary', () => {
     expect(mocks.getSession).not.toHaveBeenCalled()
   })
 })
+
+describe('media gateway session probe', () => {
+  const path = '/api/internal/media-session'
+  const cookie = '__Secure-better-auth.session_token=fixture-session.signature'
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    mocks.allow.mockReturnValue(true)
+    mocks.getSession.mockResolvedValue(null)
+  })
+
+  it('validates only the Cookie once and returns a terminal, uncacheable 204 without refreshing the session', async () => {
+    mocks.getSession.mockResolvedValue({ user: { id: 'owner' } })
+    const response = await proxy(
+      new NextRequest(`https://pixishelf.test${path}`, {
+        headers: { ...forgedHeaders, authorization: 'Bearer ignored', cookie }
+      })
+    )
+
+    expect(response.status).toBe(204)
+    expect(await response.text()).toBe('')
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(response.headers.has('x-middleware-next')).toBe(false)
+    expect(response.headers.has('set-cookie')).toBe(false)
+    expect(mocks.getSession).toHaveBeenCalledExactlyOnceWith({
+      headers: new Headers({ cookie }),
+      query: { disableCookieCache: true, disableRefresh: true }
+    })
+  })
+
+  it('rejects bearer and forged context headers without a Cookie', async () => {
+    const response = await proxy(
+      new NextRequest(`https://pixishelf.test${path}`, {
+        headers: { ...forgedHeaders, authorization: 'Bearer not-a-cookie' }
+      })
+    )
+    expect(response.status).toBe(401)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(mocks.getSession).not.toHaveBeenCalled()
+  })
+
+  it('rejects a Cookie when Better Auth does not find a valid session', async () => {
+    const response = await proxy(new NextRequest(`https://pixishelf.test${path}`, { headers: { cookie } }))
+    expect(response.status).toBe(401)
+    expect(mocks.getSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails closed without exposing lookup errors', async () => {
+    mocks.getSession.mockRejectedValue(new Error('private session backend error'))
+    const response = await proxy(new NextRequest(`https://pixishelf.test${path}`, { headers: { cookie } }))
+    expect(response.status).toBe(503)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.text()).toBe('')
+  })
+
+  it.each(['HEAD', 'POST'])('does not authorize %s requests', async (method) => {
+    const response = await proxy(new NextRequest(`https://pixishelf.test${path}`, { method, headers: { cookie } }))
+    expect(response.status).toBe(405)
+    expect(response.headers.get('allow')).toBe('GET')
+    expect(mocks.getSession).not.toHaveBeenCalled()
+  })
+
+  it.each([`${path}/child`, `${path}-other`])('leaves %s on the existing authorization path', async (nearbyPath) => {
+    mocks.getSession.mockResolvedValue({ user: { id: 'owner' } })
+    mocks.headers.mockResolvedValue(new Headers({ cookie }))
+    const response = await proxy(request(nearbyPath))
+    expect(response.headers.get('x-middleware-next')).toBe('1')
+    expect(mocks.getSession).toHaveBeenCalledExactlyOnceWith({ headers: new Headers({ cookie }) })
+  })
+
+  it('keeps global rate limiting ahead of the session lookup', async () => {
+    mocks.allow.mockReturnValue(false)
+    const response = await proxy(
+      new NextRequest(`https://pixishelf.test${path}`, { headers: { cookie, 'x-forwarded-for': '192.0.2.10' } })
+    )
+    expect(response.status).toBe(429)
+    expect(mocks.allow).toHaveBeenCalledExactlyOnceWith(1000, 'mw:192.0.2.10')
+    expect(mocks.getSession).not.toHaveBeenCalled()
+  })
+})

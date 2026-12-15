@@ -10,6 +10,8 @@ sources:
   - packages/pixishelf/app/api
   - build/docker-compose.deploy.yml
   - build/docker-compose.imgproxy-user.yml
+  - build/media-auth/server.mjs
+  - build/pixishelf-media.yml
 ---
 
 # 权限与接口边界
@@ -104,7 +106,11 @@ ImgProxy 仅允许 `local:///media/` 和 `local:///derived-media/`，Compose 没
 
 2026-12-14 局部核验：可选的 [ImgProxy 读取身份覆盖](../operations/deployment.md#imgproxy-读取身份)只修改进程用户。只读挂载不能限制**可读范围**：换成媒体所有者可能让两个挂载内原先不可读的私有内容（包括暂存目录）也可读。优先选最小权限的非 root 身份，核验宿主机端口和反向代理均受保护后才能启用；不要用 root、特权容器、放宽来源或全盘开放权限来解决拒读。
 
-若实例使用 Traefik 保护图片入口，勿发布直连宿主机端口；只允许受信容器接入共享网络，内部 ImgProxy 本身仍不校验会话。先执行 ForwardAuth，再剥离传给图片服务的凭据。转发鉴权只判断 HTTP 状态：使用 `/api/auth/get-session` 的前提是当前 App 代理对无效会话返回 401，而非 200 加空正文。变更路由、代理、容器名或升级认证组件时必须用匿名与已登录请求复验；若匿名可读立即停止放行。每张图都会增加一次会话请求，批量加载时需观察 App 限流。此为实例部署选项，不是仓库默认行为。见[飞牛 NAS 验收步骤](../operations/runbooks/fnos-traefik.md#升级换盘或重建后的验收)。
+2026-12-15 局部核验：可选 [Traefik 图片入口](../operations/runbooks/fnos-traefik.md)只保护同源 HTTPS `/_image/`，不改变通用 Compose、App 媒体 API 或移动端权限。ImgProxy 和票据网关均不发布宿主机端口，只接入受信网络。网关用 App 镜像单独启动，不持有数据库、媒体或 Better Auth 密钥。内部 ImgProxy 本身仍不鉴权，不能允许外部绕过代理。
+
+- Traefik 仅把 Cookie 交给网关 `GET /verify`。缺失或有歧义的会话直接拒绝；无有效媒体票据时，网关仅将唯一的 Better Auth 会话 Cookie 发往 `MEDIA_AUTH_APP_ORIGIN` 指定的内网 App。精确 `GET /api/internal/media-session` 由 `proxy.ts` 在全局限流后终结；禁用 Cookie 缓存和续期，查一次服务端会话，不依赖身份头、Bearer 或通用登录 HTTP 接口。仅空 `204` 表示有效，`401` 无会话、`405` 方法错误、`429` 限流、`503` 故障均不放行；不跟随重定向。相同会话并发回源合并，完成后不存会话结果。
+- 网关用进程随机密钥 HMAC-SHA256 绑定会话 Cookie 名、原始值和绝对到期时间，签发 host-only `__Secure-pixishelf-media`（5 分钟，`Path=/_image; Secure; HttpOnly; SameSite=Lax`）。有效期内只在网关验签，不滑动续期。网关重启需重新校验，限单副本。票据不授予 App 权限，也不改变实例内所有登录账户共享媒体访问权的模型。成功网页退出同时清除此票据；缺失原会话 Cookie 时，单持票据无效。若客户端仍持两者，服务端撤权后新网络请求最多还有 5 分钟可用。
+- 验签通过后移除传给 ImgProxy 的 Cookie 和 Authorization。成功图片允许浏览器私有缓存 1 小时，按 Cookie 和 Accept 区分；Cookie 变化（含重新签票）可能导致提前未命中。上游 4xx/5xx 改为空体、原状态、`no-store`。缓存命中不发网络请求，不会实时感知远端撤权、删除或未改变 URL 的替换；退出不抹除已显示或已落盘的字节。禁止 CDN 共享缓存和记录凭据。切换或升级须按[验收步骤](../operations/runbooks/fnos-traefik.md#升级换盘或重建后的验收)复验，匿名可读立即停用入口。
 
 三个 Worker lane 共用同一数据库凭据与读写挂载，属于调度/capability 边界，不是操作系统权限隔离。解析 Executor 不写媒体，下载仅写隔离的 generation staging；发布/回收/恢复/清理在 writer lane 进行；所有文件操作仍须校验根目录、符号链接与文件类型。App 默认 ro 与部分上传/替换写入口存在部署配置差异，需显式允许写挂载才能执行，不能误称默认只读覆盖所有部署。
 

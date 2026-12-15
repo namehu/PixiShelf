@@ -6,6 +6,8 @@ sources:
   - build/Dockerfile
   - build/worker.Dockerfile
   - build/entrypoint.sh
+  - build/media-auth/server.mjs
+  - build/pixishelf-media.yml
   - build/docker-compose.dev.yml
   - build/docker-compose.deploy.yml
 ---
@@ -19,6 +21,8 @@ sources:
 | 资产                        | 用途                                                                                    |
 | --------------------------- | --------------------------------------------------------------------------------------- |
 | `Dockerfile`                | Next.js standalone App；直接编译 workspace 源码，交付版本化 WebP 资源与 Prisma 维护工具 |
+| `media-auth/server.mjs`       | App 镜像内的可选独立媒体网关入口 `/app/media-auth.mjs`，不经过 App 迁移脚本 |
+| `pixishelf-media.yml`         | [飞牛 NAS](../docs/operations/runbooks/fnos-traefik.md) 的 Traefik 动态配置，不是 Compose 覆盖文件 |
 | `worker.Dockerfile`         | 独立 DB/contracts/runtime/executors/Worker 构建；不复制 Next.js 应用源码                |
 | `entrypoint.sh`             | App 启动前检查迁移边界、执行 migrate deploy，再启动应用                                 |
 | `docker-compose.dev.yml`    | 本地依赖与 Worker 构建；App 在宿主机开发，scheduler 按 profile 启用                     |

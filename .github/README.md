@@ -31,7 +31,7 @@ CI 的 `webp` job 固定使用 `ubuntu-24.04`（2026-10-28 局部核验）：当
 
 1. 两个 build job 分别构建 `pixishelf` 与 `pixishelf-worker` 的 `linux/amd64` OCI archive，同时复用/更新 GHCR `:cache`；此时不发布版本、SHA 或 latest 标签。
 2. 两个 build 全成功后，publish 下载**本次运行** artifact，校验 SHA-256，以 `skopeo --preserve-digests` 原样发布到 GHCR 与 Docker Hub，不重新构建。
-3. 两个发布均成功后，tag 运行创建 Release 并扫描镜像；Release 附带 Compose、环境模板、init.sql 和 DEPLOYMENT 跳转页。
+3. 两个发布均成功后，tag 运行创建 Release 并扫描镜像；Release 附带 Compose、环境模板、init.sql、DEPLOYMENT 跳转页和可选的 [Traefik 动态配置](../docs/operations/runbooks/fnos-traefik.md)。
 4. `Release timings` 汇总本 attempt 的各 job/step 耗时，包含失败结果；并行耗时不能相加当墙钟总时长。
 
 当前镜像为 `ghcr.io/<owner>/pixishelf`、`ghcr.io/<owner>/pixishelf-worker` 及 Docker Hub 同名镜像，没有 API/Web 双镜像。tag 运行发布版本与 latest，另外包含 SHA 标签；手动运行按 metadata 规则产生标签，不保证更新 latest。当前不构建 arm64。

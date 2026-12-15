@@ -1,0 +1,38 @@
+# Traefik file provider. Attach pixishelf-media@file ONLY to the HTTPS /_image router.
+http:
+  middlewares:
+    pixishelf-media:
+      chain:
+        middlewares:
+          - pixishelf-media-auth
+          - pixishelf-media-errors
+          - pixishelf-media-privacy
+          - pixishelf-media-strip
+    pixishelf-media-auth:
+      forwardAuth:
+        address: http://pixishelf-media-auth:5432/verify
+        trustForwardHeader: false
+        authRequestHeaders: [Cookie]
+        addAuthCookiesToResponse: [__Secure-pixishelf-media]
+    # Catch upstream failures outside the cache middleware. Never cache a broken image.
+    pixishelf-media-errors:
+      errors:
+        status: ['400-599']
+        service: pixishelf-media-errors
+        query: '/error/{status}'
+    pixishelf-media-privacy:
+      headers:
+        customRequestHeaders:
+          Cookie: ''
+          Authorization: ''
+        customResponseHeaders:
+          Cache-Control: 'private, max-age=3600'
+          Vary: 'Cookie, Accept'
+    pixishelf-media-strip:
+      stripPrefix:
+        prefixes: [/_image]
+  services:
+    pixishelf-media-errors:
+      loadBalancer:
+        servers:
+          - url: http://pixishelf-media-auth:5432

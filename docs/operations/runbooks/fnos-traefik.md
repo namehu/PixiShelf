@@ -1,8 +1,10 @@
 ---
 status: current
 scope: 飞牛 NAS 既有单文件 Compose 实例的 Traefik 图片入口、升级与回退
-last-verified: 2026-12-14
+last-verified: 2026-12-15
 sources:
+  - build/media-auth/server.mjs
+  - build/pixishelf-media.yml
   - scripts/update-production.sh
   - build/docker-compose.deploy.yml
   - build/docker-compose.imgproxy-user.yml
@@ -20,22 +22,41 @@ sources:
 
 ## 图片请求走哪条路
 
-浏览器使用 `NEXT_PUBLIC_IMGPROXY_URL` 指向站点同源的 `/_image`。Traefik 在 HTTPS 入口按站点 Host 和 路径前缀 `/_image` 匹配图片路由（`websecure`、TLS、优先级 100），其余页面和 API 走 App。Traefik 经外部 Docker 网络 `web` 访问 App 的 5430 和 ImgProxy 的 5431；**ImgProxy 不配置宿主机 `ports`**。共享网络只能接入受信容器，详见[权限边界](../../security/access-control.md#服务网络和存储矩阵)。
+适用于已有同源 HTTPS `/_image` 路由、Traefik 3.3.3 且启用了目录型 file provider 的实例。自 v0.56.16 起可以把逐图调用 `/api/auth/get-session` 的旧中间件换成短期签名 Cookie 网关。**只升级镜像不会切换路由。** 不改数据库、文件权限或媒体挂载。先受限保存原 Compose、Traefik 配置、环境文件、镜像 ID 和校验值；本次回退单位是图片路由与网关，不是数据卷。
 
-下面只列出 `imgproxy.labels` 的中间件核对项，不是完整 Compose。`<App内部DNS>` 要换成 Traefik 在 `web` 上能唯一解析到本项目 App 的名称，不能照抄模板容器名，也不要绕回公网入口。
+`NEXT_PUBLIC_IMGPROXY_URL` 指向同源 `/_image`。浏览器先查私有缓存，未命中才到 Traefik。网关在首次取图或票据失效时向 App 验证会话，随后本地验签。授权与缓存期限、注销及撤权限制见[权限边界](../../security/access-control.md#服务网络和存储矩阵)。不适合在不允许落盘私图的共享浏览器上启用。
 
-```yaml
-traefik.http.routers.imageproxy.middlewares: pixishelf-image-auth,pixishelf-image-privacy,strip-image-prefix
-traefik.http.middlewares.pixishelf-image-auth.forwardauth.address: http://<App内部DNS>:5430/api/auth/get-session
-traefik.http.middlewares.pixishelf-image-auth.forwardauth.trustForwardHeader: 'false'
-traefik.http.middlewares.pixishelf-image-auth.forwardauth.authRequestHeaders: Cookie
-traefik.http.middlewares.pixishelf-image-privacy.headers.customrequestheaders.Cookie: ''
-traefik.http.middlewares.pixishelf-image-privacy.headers.customrequestheaders.Authorization: ''
-traefik.http.middlewares.pixishelf-image-privacy.headers.customresponseheaders.Cache-Control: private, no-store
-traefik.http.middlewares.strip-image-prefix.stripprefix.prefixes: /_image
-```
+### 首次切换
 
-顺序是先用 Cookie 验证会话，再移除传给图片服务的凭据，最后去掉路径前缀。ImgProxy 的 `user` 直接写在实际服务中，取在 NAS 上验证过的非 root `UID:GID`；`/mnt/pixishelf/media` 和 `/mnt/pixishelf/derived-media` 均只读，`IMGPROXY_ALLOWED_SOURCES` 限定为 `local:///media/,local:///derived-media/`。仓库的[可选覆盖文件](../../../build/docker-compose.imgproxy-user.yml)只设置用户，不提供路由或鉴权。
+1. 先保留原有受保护的图片路由，按下节升级 App、Worker。将以下服务合并到 NAS 的 `services`，**镜像与 App 完全一致**，`app` 要在网关所连网络上唯一可解析（共享 `web` 上用本项目唯一 App 容器名替换）。`pixishelf-media-auth` 在 `web` 也必须唯一。网关单副本、不发布端口、不加载 App 的 `.env`、不挂媒体、不运行迁移。
+
+   ```yaml
+   media-auth:
+     image: docker.io/dockernamehu/pixishelf:${IMAGE_TAG:-latest}
+     entrypoint: ['node', '/app/media-auth.mjs']
+     environment:
+       MEDIA_AUTH_APP_ORIGIN: http://app:5430
+     networks:
+       web:
+         aliases: [pixishelf-media-auth]
+     labels:
+       traefik.enable: 'false'
+     healthcheck:
+       test: ['CMD', 'curl', '-fsSI', 'http://127.0.0.1:5432/healthz']
+       interval: 10s
+       timeout: 3s
+       retries: 3
+     restart: unless-stopped
+     logging:
+       driver: json-file
+       options: { max-size: '10m', max-file: '5' }
+   ```
+
+2. 确认 `web` 是既有外部网络，执行下节网关启动命令。把同版本 Release 中的 [pixishelf-media.yml](../../../build/pixishelf-media.yml) 放进 Traefik 已监听的动态配置目录（**不是** Compose 文件）。确认 `pixishelf-media@file` 加载无误；若改网关 DNS，同步改文件的两处地址。探活只用 `HEAD /healthz`，鉴权只用 `GET /verify`。
+3. 保留 `imgproxy` 的 HTTPS Host、``PathPrefix(`/_image/`)``、优先级 100、TLS、`websecure`、`web` 网络与内部 5431 服务。移除旧图片中间件定义，把 `traefik.http.routers.imageproxy.middlewares` **替换**为 `pixishelf-media@file`。勿叠加旧的 `get-session`、`no-store` 或第二次前缀剥离。保持无宿主机 `ports`，原始与派生挂载只读，来源限定 `local:///media/,local:///derived-media/`，保留已验证的非 root `user`。
+4. 核对 `config --quiet` 和变更范围，按文末命令仅重建 ImgProxy 并立即验收。新链顺序为验签、错误捕获、剥离凭据并设置私有缓存、移除前缀。不要把错误捕获移到缓存头之后，否则上游错误也会缓存。
+
+出现异常先停用图片路由，恢复原有受保护中间件和 `private, no-store`，仅重建 ImgProxy；确认匿名 401、登录 200 后再停网关并移除新动态文件。旧链仍有批量限流风险；回退无法抹掉浏览器已保存的内容，必要时清除站点缓存。不得恢复公开端口。
 
 ## 日常升级 App 和 Worker
 
@@ -56,17 +77,24 @@ bash ./update-production.sh --compose-file ./docker-compose.yml --env-file ./.en
 
 脚本只传一个 `-f`，不会自动合并额外覆盖文件，也不改写 Compose 或 `.env`。它拉取并重建 App 和 Worker，由 App 入口执行迁移，检查 Worker READY 和能力，并恢复脚本启动时识别到的运行中调度器。它不显式重建 ImgProxy，也**不验证图片鉴权**。升级后仍须做下列检查。
 
+已引入网关时，在 App 升级后使用同一个镜像版本更新它（脚本不会代做）。新进程第一次取图会重新检查会话，无须保留签名密钥。
+
+```bash
+docker compose --env-file ./.env -f ./docker-compose.yml up -d --no-deps --pull never --wait media-auth
+```
+
 ## 升级、换盘或重建后的验收
 
-1. 核对 `ps`、ImgProxy 运行用户、双只读挂载和端口。`config --hash imgproxy` 应与运行容器的 `com.docker.compose.config-hash` 标签相符；宿主机不应监听 5431。哈希一致不能代替实际请求。
-2. 在终端设置 `SITE_ORIGIN` 为真实 HTTPS 站点源（含非默认端口，不含末尾斜线）。以下两个匿名请求都应返回 **401**，再用已知真实图片路径匿名复测一次。不要跟随重定向或记录私有路径与 Cookie。
+1. 核对 `ps`、网关健康、ImgProxy 运行用户、双只读挂载和端口。`config --hash imgproxy` 应与运行容器的 `com.docker.compose.config-hash` 标签相符；不发布网关、ImgProxy 的端口。哈希一致不能代替实际请求。
+2. 设置 `SITE_ORIGIN` 为实际 HTTPS 站点源（含非默认端口，不含末尾斜线）。以下匿名请求都要返回 **401**，再用真实图片路径匿名复测。不要跟随重定向或记录私有路径与 Cookie。
 
    ```bash
-   curl -sS -o /dev/null -w '%{http_code}\n' "${SITE_ORIGIN:?}/api/auth/get-session?entry=direct"
+   curl -sS -o /dev/null -w '%{http_code}\n' "${SITE_ORIGIN:?}/api/internal/media-session?entry=direct"
    curl -sS -o /dev/null -w '%{http_code}\n' "${SITE_ORIGIN:?}/_image/health?entry=direct"
    ```
 
-3. 已登录浏览器打开 `/artworks/<id>?entry=direct`，禁用缓存复测曾失败页、正常页和派生封面，确认实际图片返回 200、能解码，响应含 `Cache-Control: private, no-store`。批量翻页观察 429。完成[运行验证](../deployment.md#运行验证与观察)后再恢复手动暂停的调度。
+3. 新浏览器会话登录，打开 `/artworks/<id>?entry=direct`，检查首个成功响应签发媒体 Cookie；禁用缓存连续加载至少 250 张图，检查原图和派生图正常解码、无 429、有效期内不逐图查 App。启用缓存往回滚，确认同一 URL 和 Cookie 下有本地缓存命中。未命中时检查 `Cache-Control: private, max-age=3600` 和 `Vary` 含 `Cookie`；错误不能带一小时缓存。5 分钟后请求新图应自动续签。
+4. 退出后确认媒体 Cookie 清除、同一图片新请求 401；不同账户不能复用旧票据。若匿名可读立即停用入口。完成[运行验证](../deployment.md#运行验证与观察)后再恢复手动暂停的调度。
 
 ## 仅调整图片读取身份与回退
 

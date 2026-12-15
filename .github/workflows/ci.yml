@@ -66,6 +66,9 @@ jobs:
       - name: Typecheck Web
         run: pnpm --filter @pixishelf/next typecheck
 
+      - name: Test media ForwardAuth gateway
+        run: node --test build/media-auth/__tests__/*.test.mjs
+
       - name: Test Web
         run: pnpm --filter @pixishelf/next test
 

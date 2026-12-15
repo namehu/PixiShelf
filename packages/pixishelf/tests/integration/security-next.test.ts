@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdtemp, mkdir, copyFile, writeFile, symlink, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { describe, expect, it } from 'vitest'
@@ -16,7 +15,7 @@ const failure = `postgresql://fixture:${secrets[0]}@localhost/fixture\nCookie: a
 
 function stop(child: ChildProcess) {
   return new Promise<void>((resolve) => {
-    if (child.exitCode !== null) return resolve()
+    if (child.exitCode !== null || child.signalCode !== null) return resolve()
     const timeout = setTimeout(() => child.kill('SIGKILL'), 5000)
     child.once('exit', () => {
       clearTimeout(timeout)
@@ -28,7 +27,9 @@ function stop(child: ChildProcess) {
 
 describe('production Next authorization and error transport', () => {
   it('fails closed at proxy and Route recheck and redacts authorized failures in responses and real logs', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pixishelf-security-next-'))
+    // Webpack needs relative paths to Next's client entries on the same Windows drive.
+    const root = dirname(appRoot)
+    const directory = await mkdtemp(join(root, 'pixishelf-security-next-'))
     const environment: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: directory,
@@ -84,10 +85,15 @@ describe('production Next authorization and error transport', () => {
             target: 'ES2022',
             lib: ['dom', 'esnext'],
             allowJs: true,
+            allowImportingTsExtensions: true,
+            strictNullChecks: true,
             esModuleInterop: true,
             module: 'esnext',
             moduleResolution: 'bundler',
-            paths: { '@/*': ['./*'] },
+            paths: {
+              '@/*': ['./*'],
+              '@pixishelf/job-contracts': ['../pixishelf-job-contracts/src/index.ts']
+            },
             skipLibCheck: true
           }
         })
@@ -99,8 +105,10 @@ describe('production Next authorization and error transport', () => {
       )
       await put('app/page.tsx', 'export default function Page() { return <main>Security fixture</main> }')
       await put(
-        'lib/auth.js',
-        `export const auth = { api: { getSession: async ({ headers }) => {
+        'lib/auth.ts',
+        `export const auth = { api: { getSession: async ({ headers }: {
+          headers: Headers; query?: { disableCookieCache?: boolean; disableRefresh?: boolean };
+        }) => {
         const mode = headers.get('cookie') || '';
         if (mode.includes('provider-failure') || (mode.includes('route-failure') && headers.get('x-pathname'))) throw new Error(${JSON.stringify(failure)});
         if (!mode.includes('fixture-valid') && !mode.includes('route-failure')) return null;
@@ -170,6 +178,15 @@ describe('production Next authorization and error transport', () => {
       expect(recheck.status).toBe(500)
       expect(await recheck.json()).toEqual({ error: 'Internal Server Error' })
       expect(output).not.toContain('FIXTURE_BUSINESS_CALLED')
+      const mediaSessionPath = '/api/internal/media-session'
+      const mediaSession = await request('fixture-valid', mediaSessionPath, 'GET')
+      expect(mediaSession.status).toBe(204)
+      expect(mediaSession.headers.get('cache-control')).toBe('no-store')
+      expect(await mediaSession.text()).toBe('')
+      expect((await request('', mediaSessionPath, 'GET')).status).toBe(401)
+      expect((await request('provider-failure', mediaSessionPath, 'GET')).status).toBe(503)
+      expect((await request('fixture-valid', mediaSessionPath, 'POST')).status).toBe(405)
+      expect((await request('fixture-valid', `${mediaSessionPath}/child`, 'GET')).status).toBe(404)
       const mobileDenied = await request('', '/api/mobile/v1/probe', 'GET')
       expect(mobileDenied.status).toBe(401)
       expect((await request('fixture-valid', '/api/mobile/v1/probe', 'GET')).status).toBe(401)
