@@ -210,3 +210,75 @@ describe('Worker deployment boundary', () => {
     )
   })
 })
+
+describe('Production update script', () => {
+  // Run the real Bash flow, but intercept Docker before any command can reach a daemon.
+  function update(scenario: string, ...options: string[]) {
+    const bash =
+      process.platform === 'win32'
+        ? join(process.env.ProgramFiles ?? 'C:/Program Files', 'Git/bin/bash.exe')
+        : '/bin/bash'
+    const script = shellPath(fileURLToPath(new URL('scripts/update-production.sh', repositoryRoot)))
+    const harness = `
+      docker() {
+        shift 5 # compose --env-file FILE -f FILE
+        echo "$*" >&2
+        case "$*" in
+          'config --services')
+            echo postgres; echo app; echo worker
+            if [[ $SCENARIO != standard ]]; then echo media-auth; fi ;;
+          'ps --status running --services')
+            # scheduler runs under a profile not listed by config --services.
+            if [[ $SCENARIO != standard ]]; then echo scheduler; fi ;;
+          'exec -T postgres '*to_regclass*) echo no ;;
+          'exec -T postgres '*system_jobs*) echo 0 ;;
+          'up '*" media-auth") if [[ $SCENARIO == unhealthy ]]; then return 23; fi ;;
+          'images -q app') echo current ;;
+          'images -q media-auth') if [[ $SCENARIO == stale ]]; then echo old; else echo current; fi ;;
+        esac
+      }
+      source "$0" --compose-file "$0" --env-file "$0" "$@"
+    `
+    return spawnSync(bash, ['-c', harness, script, ...options], {
+      env: { PATH: '/usr/bin:/bin', PIXISHELF_UPDATE_WAIT_TIMEOUT_SECONDS: '42', SCENARIO: scenario },
+      encoding: 'utf8'
+    })
+  }
+
+  it('waits for the optional gateway between App and Worker, then restores the running scheduler', () => {
+    const result = update('gateway')
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stderr.split('\n').filter((line) => /^(pull|stop|up|images) /.test(line))).toEqual([
+      'pull app worker',
+      'stop scheduler',
+      'stop app worker',
+      'up -d --force-recreate --wait --wait-timeout 42 app',
+      'up -d --no-deps --pull never --wait --wait-timeout 42 media-auth',
+      'images -q app',
+      'images -q media-auth',
+      'up -d --force-recreate --wait --wait-timeout 42 worker',
+      'up -d scheduler',
+      'images app worker media-auth'
+    ])
+    expect(result.stderr).toMatch(/capability-audit\.cjs\nup -d scheduler/)
+  })
+
+  it('skips an absent gateway and leaves a stopped scheduler alone', () => {
+    const result = update('standard')
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stderr).not.toMatch(/media-auth|scheduler/)
+    expect(result.stderr).toContain('images app worker')
+  })
+
+  it.each([
+    ['unhealthy', 'start-media-auth', 23],
+    ['stale', 'verify-media-auth-image', 1]
+  ])('stops before Worker and scheduler if the gateway is %s', (scenario, phase, status) => {
+    const result = update(scenario, '--no-pull')
+    expect(result.status, result.stderr).toBe(status)
+    expect(result.stderr).toContain(`Production update failed during phase: ${phase}`)
+    expect(result.stderr).toContain('Scheduler remains stopped')
+    expect(result.stderr).not.toMatch(/^pull |^up .* (worker|scheduler)$/m)
+    expect(result.stdout).not.toContain('completed successfully')
+  })
+})

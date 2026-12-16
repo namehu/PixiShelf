@@ -33,7 +33,7 @@ usage() {
   cat <<'EOF'
 Usage: sudo bash ./scripts/update-production.sh [options]
 
-Safely updates the PixiShelf App and general Worker as one release unit.
+Updates the PixiShelf App, optional media-auth gateway and general Worker together.
 
 Options:
   --force                Continue even when executing background jobs exist.
@@ -103,13 +103,7 @@ detect_compose_file() {
 }
 
 service_exists() {
-  local service="$1"
-  "${COMPOSE[@]}" config --services | grep -Fxq "$service"
-}
-
-service_is_running() {
-  local service="$1"
-  "${COMPOSE[@]}" ps --status running --services | grep -Fxq "$service"
+  grep -Fxq "$1" <<< "$COMPOSE_SERVICES"
 }
 
 executing_job_count() {
@@ -184,6 +178,21 @@ abort_for_executing_jobs() {
   log_error "Wait for a safe terminal state, or explicitly rerun with --force."
   restore_scheduler_after_preflight_abort
   exit 2
+}
+
+update_media_auth() {
+  local app_image gateway_image
+  UPDATE_PHASE="start-media-auth"
+  log_info "Updating media-auth from the local App image and waiting for gateway health..."
+  "${COMPOSE[@]}" up -d --no-deps --pull never --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" media-auth
+
+  UPDATE_PHASE="verify-media-auth-image"
+  app_image=$("${COMPOSE[@]}" images -q app)
+  gateway_image=$("${COMPOSE[@]}" images -q media-auth)
+  if [ -z "$app_image" ] || [ "$gateway_image" != "$app_image" ]; then
+    log_error "media-auth must use the same image as app. Check the Compose image references."
+    return 1
+  fi
 }
 
 wait_for_worker_ready() {
@@ -290,6 +299,8 @@ fi
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
 
 "${COMPOSE[@]}" version >/dev/null
+COMPOSE_SERVICES=$("${COMPOSE[@]}" config --services)
+UPDATED_SERVICES=(app worker)
 for required_service in postgres app worker; do
   if ! service_exists "$required_service"; then
     log_error "Required service is missing from Compose: $required_service"
@@ -297,7 +308,9 @@ for required_service in postgres app worker; do
   fi
 done
 
-if service_exists scheduler && service_is_running scheduler; then
+# A running scheduler can belong to a profile absent from config --services.
+RUNNING_SERVICES=$("${COMPOSE[@]}" ps --status running --services)
+if grep -Fxq scheduler <<< "$RUNNING_SERVICES"; then
   SCHEDULER_WAS_RUNNING=true
 fi
 
@@ -357,6 +370,11 @@ UPDATE_PHASE="start-app"
 log_info "Starting App first so prisma migrate deploy completes before Worker startup..."
 "${COMPOSE[@]}" up -d --force-recreate --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" app
 
+if service_exists media-auth; then
+  update_media_auth
+  UPDATED_SERVICES+=(media-auth)
+fi
+
 UPDATE_PHASE="start-worker"
 log_info "Starting the general Worker..."
 "${COMPOSE[@]}" up -d --force-recreate --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" worker
@@ -378,11 +396,11 @@ fi
 
 UPDATE_PHASE="final-verification"
 log_info "Updated image inventory:"
-"${COMPOSE[@]}" images app worker
+"${COMPOSE[@]}" images "${UPDATED_SERVICES[@]}"
 log_info "Final service state:"
 "${COMPOSE[@]}" ps
-log_info "Recent App and Worker logs:"
-"${COMPOSE[@]}" logs --tail=100 app worker
+log_info "Recent logs: ${UPDATED_SERVICES[*]}"
+"${COMPOSE[@]}" logs --tail=100 "${UPDATED_SERVICES[@]}"
 
 trap - ERR
 log_info "PixiShelf production update completed successfully."

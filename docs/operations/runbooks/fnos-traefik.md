@@ -52,13 +52,13 @@ sources:
        options: { max-size: '10m', max-file: '5' }
    ```
 
-2. 确认 `web` 是既有外部网络，执行下节网关启动命令。把同版本 Release 中的 [pixishelf-media.yml](../../../build/pixishelf-media.yml) 放进 Traefik 已监听的动态配置目录（**不是** Compose 文件）。确认 `pixishelf-media@file` 加载无误；若改网关 DNS，同步改文件的两处地址。探活只用 `HEAD /healthz`，鉴权只用 `GET /verify`。
+2. 确认 `web` 是既有外部网络。首次添加网关、App 已升级时，执行 `docker compose --env-file ./.env -f ./docker-compose.yml up -d --no-deps --pull never --wait media-auth`。把同版本 Release 中的 [pixishelf-media.yml](../../../build/pixishelf-media.yml) 放进 Traefik 已监听的动态配置目录（**不是** Compose 文件）。确认 `pixishelf-media@file` 加载无误；若改网关 DNS，同步改文件的两处地址。探活只用 `HEAD /healthz`，鉴权只用 `GET /verify`。
 3. 保留 `imgproxy` 的 HTTPS Host、``PathPrefix(`/_image/`)``、优先级 100、TLS、`websecure`、`web` 网络与内部 5431 服务。移除旧图片中间件定义，把 `traefik.http.routers.imageproxy.middlewares` **替换**为 `pixishelf-media@file`。勿叠加旧的 `get-session`、`no-store` 或第二次前缀剥离。保持无宿主机 `ports`，原始与派生挂载只读，来源限定 `local:///media/,local:///derived-media/`，保留已验证的非 root `user`。
 4. 核对 `config --quiet` 和变更范围，按文末命令仅重建 ImgProxy 并立即验收。新链顺序为验签、错误捕获、剥离凭据并设置私有缓存、移除前缀。不要把错误捕获移到缓存头之后，否则上游错误也会缓存。
 
 出现异常先停用图片路由，恢复原有受保护中间件和 `private, no-store`，仅重建 ImgProxy；确认匿名 401、登录 200 后再停网关并移除新动态文件。旧链仍有批量限流风险；回退无法抹掉浏览器已保存的内容，必要时清除站点缓存。不得恢复公开端口。
 
-## 日常升级 App 和 Worker
+## 日常升级 App、可选网关和 Worker
 
 在 **NAS 原部署目录**执行，沿用原项目名和 profile。先做只读核对，若 `ps` 找不到原容器、挂载指向空目录，或实际调度器与服务列表不符，先查清差异，不要创建第二套项目。
 
@@ -75,13 +75,9 @@ docker compose --env-file ./.env -f ./docker-compose.yml config --hash imgproxy
 bash ./update-production.sh --compose-file ./docker-compose.yml --env-file ./.env
 ```
 
-脚本只传一个 `-f`，不会自动合并额外覆盖文件，也不改写 Compose 或 `.env`。它拉取并重建 App 和 Worker，由 App 入口执行迁移，检查 Worker READY 和能力，并恢复脚本启动时识别到的运行中调度器。它不显式重建 ImgProxy，也**不验证图片鉴权**。升级后仍须做下列检查。
+先确认 NAS 上的脚本已同步（`bash ./update-production.sh --help` 包含 `media-auth`）；只拉取新镜像不会替换宿主机脚本。已按上节部署网关后，日常升级只需上面一条更新命令。脚本按[部署基线](../deployment.md#标准发布)检查网关健康和镜像一致性，不需要再单独启动网关。新进程首次取图会重新检查会话。
 
-已引入网关时，在 App 升级后使用同一个镜像版本更新它（脚本不会代做）。新进程第一次取图会重新检查会话，无须保留签名密钥。
-
-```bash
-docker compose --env-file ./.env -f ./docker-compose.yml up -d --no-deps --pull never --wait media-auth
-```
+脚本只传一个 `-f`，不会合并额外覆盖文件、改写 Compose、`.env` 或 Traefik 配置，也不显式重建 ImgProxy。网关健康不等于图片鉴权通过，升级后仍须做下列检查。
 
 ## 升级、换盘或重建后的验收
 

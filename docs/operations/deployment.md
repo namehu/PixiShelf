@@ -117,7 +117,9 @@ sudo bash ./scripts/update-production.sh \
   --compose-file build/docker-compose.deploy.yml --env-file build/.env
 ```
 
-脚本成对更新 App/Worker，并恢复原本运行的 scheduler；默认拉取镜像。`--no-pull` 使用已有镜像；`--force` 仅允许中断执行中任务，不豁免审计和备份。`PIXISHELF_PRE_UPDATE_HOOK` 是停写后的可执行检查点脚本；未配置时更新脚本只警告，**不会自动创建备份**。脚本先启动 App，由 entrypoint 迁移，再启动 Worker，因此首次跨越专用迁移边界应使用上方显式流程。
+脚本成对更新 App/Worker，并恢复原本运行的 scheduler；默认拉取镜像。`--no-pull` 使用已有镜像；`--force` 仅允许中断执行中任务，不豁免审计和备份。`PIXISHELF_PRE_UPDATE_HOOK` 是停写后的可执行检查点脚本；未配置时更新脚本只警告，**不会自动创建备份**。首次跨越专用迁移边界应使用上方显式流程。
+
+App 入口完成迁移并就绪后，若当前 Compose 服务列表包含 `media-auth`，脚本复用 App 本地镜像更新网关（`--no-deps --pull never`），按 Compose 健康检查等待并比对两者的镜像 ID；未配置网关则跳过。网关失败时中止升级，Worker 和已暂停的 scheduler 保持停止。脚本仅在 Worker READY 和能力检查通过后恢复本次启动时正在运行的 scheduler，即使其 profile 未显式启用。若上次失败后调度仍停着，重试成功并完成验收后需手动恢复原调度。首次接入网关仍需按[飞牛手册](./runbooks/fnos-traefik.md)配置服务和路由。
 
 ## 运行验证与观察
 
