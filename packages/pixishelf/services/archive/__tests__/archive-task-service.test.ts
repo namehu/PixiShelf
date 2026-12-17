@@ -82,6 +82,46 @@ describe('archive task service input contracts', () => {
     expect(findMany.mock.calls[0]![0].where).toEqual({ id: 'task-active' })
   })
 
+  it('shows the active provider cooldown only on queued downloads, not publication or another provider', async () => {
+    const now = new Date('2026-12-17T03:43:00Z')
+    const until = new Date('2026-12-18T00:18:00Z')
+    const findMany = vi.fn(async () => [{ providerKey: 'e-hentai', penaltyUntil: until }])
+    const waiting = {
+      id: 'download',
+      providerKey: 'e-hentai',
+      externalId: '1',
+      submittedUrl: 'https://e-hentai.org/g/1/token/',
+      status: 'PENDING',
+      phase: 'DOWNLOAD',
+      completedItems: 0,
+      totalItems: 1,
+      errorCode: null,
+      errorMessage: null,
+      warning: null,
+      normalizedMetadata: {},
+      systemJob: { id: 'job', status: 'PENDING', message: null, progress: 0 },
+      intakeItems: []
+    }
+    const database = {
+      archiveProviderThrottle: { findMany },
+      artworkExternalRef: { findMany: async () => [] },
+      discoveryPendingCreator: { findMany: async () => [] },
+      archiveImport: {
+        findMany: async () => [
+          waiting,
+          { ...waiting, id: 'publish', phase: 'PUBLISH' },
+          { ...waiting, id: 'other', providerKey: 'other' }
+        ]
+      }
+    }
+    const page = await listArchiveTasks({ limit: 50 }, { database: database as never, now: () => now })
+    expect(findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { providerKey: { in: ['e-hentai', 'other'] }, penaltyUntil: { gt: now } },
+      select: { providerKey: true, penaltyUntil: true }
+    })
+    expect(page.items.map((item) => item.providerCooldownUntil)).toEqual([until, undefined, undefined])
+  })
+
   it('projects live archive aggregates instead of the throttled queue progress while downloading', async () => {
     const timestamp = new Date('2026-08-19T00:00:00.000Z')
     const taskPage = await listArchiveTasks(

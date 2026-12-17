@@ -48,6 +48,19 @@ export function resourceKeyForExecutionLane(lane: ExecutionLane) {
       : BACKGROUND_WRITER_LANE_RESOURCE
 }
 
+// Keep cooled downloads out of the priority-aging batch as well as the claim candidates.
+const ARCHIVE_DOWNLOAD_COOLDOWN_PREDICATE = `(
+             job."type" NOT IN ('ARCHIVE_DOWNLOAD', 'ARCHIVE_IMPORT')
+             OR NOT EXISTS (
+               SELECT 1
+               FROM "archive_imports" AS archive_import
+               JOIN "archive_provider_throttles" AS throttle ON throttle."providerKey" = archive_import."providerKey"
+               WHERE archive_import."systemJobId" = job."id"
+                 AND (job."type" = 'ARCHIVE_DOWNLOAD' OR archive_import."phase" = 'LEGACY')
+                 AND throttle."penaltyUntil" > $1
+             )
+           )`
+
 const EXECUTING_JOB_STATUSES = ['RUNNING', 'PAUSING', 'CANCELLING'] as const
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const SENSITIVE_EVENT_KEY =
@@ -437,6 +450,7 @@ export class PostgresQueueRepository {
            )
            AND "attempt" < "maxAttempts"
            AND "cancelRequestedAt" IS NULL
+           AND ${ARCHIVE_DOWNLOAD_COOLDOWN_PREDICATE}
            AND (
              job."type" NOT IN ('ARCHIVE_IMPORT', 'ARCHIVE_DOWNLOAD', 'ARCHIVE_PUBLISH')
              OR NOT EXISTS (
@@ -1920,18 +1934,19 @@ export class PostgresQueueRepository {
            ) END AS "agedPriority",
            "availableAt",
            "createdAt"
-         FROM "system_jobs"
+         FROM "system_jobs" AS job
          WHERE "definitionVersion" > 0
            AND "executionLane" = $4::"JobExecutionLane"
            AND EXISTS (
              SELECT 1
              FROM jsonb_array_elements($3::jsonb) AS capability
-             WHERE capability->>'jobType' = "system_jobs"."type"
-               AND capability->>'executionLane' = "system_jobs"."executionLane"::text
-               AND "system_jobs"."definitionVersion" IN (
+             WHERE capability->>'jobType' = job."type"
+               AND capability->>'executionLane' = job."executionLane"::text
+               AND job."definitionVersion" IN (
                  SELECT jsonb_array_elements_text(capability->'definitionVersions')::integer
                )
            )
+           AND ${ARCHIVE_DOWNLOAD_COOLDOWN_PREDICATE}
            AND (
              "status" = 'PENDING'
              OR (

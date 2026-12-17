@@ -718,6 +718,31 @@ describe('archive executor', () => {
     expect(context.finalizeInTransaction).toHaveBeenCalledOnce()
   })
 
+  it('pauses a large batch on a source ban without retrying or draining the remaining pages', async () => {
+    const transaction = createTransaction()
+    const items = Array.from({ length: 100 }, (_, pageIndex) => ({ ...archiveItem, id: 'page-' + pageIndex, pageIndex }))
+    transaction.archiveImportItem.updateMany.mockResolvedValue({ count: 1 })
+    transaction.archiveImport.findUnique.mockResolvedValue({ ...archiveImport, totalItems: items.length, items })
+    transaction.setting.findUnique.mockResolvedValue({ value: '1' })
+    const context = createContext(transaction)
+    const deps = dependencies(transaction)
+    deps.config.mediaConcurrency = 1
+    const openMedia = vi.fn(async () => {
+      throw new ArchiveExecutorError('REMOTE_RATE_LIMITED', '来源暂时封禁', {
+        pause: true, recoverable: true, httpStatus: 200, stage: 'SOURCE_PAGE', retryAfterMs: 74_100_000
+      })
+    })
+    deps.providers = new DefaultArchiveMediaProviderRegistry([{ key: 'test', openMedia }])
+    await executeArchiveImport(context, deps)
+    expect(openMedia).toHaveBeenCalledOnce()
+    expect(deps.sleep).not.toHaveBeenCalled()
+    expect(context.__scope.pause).toHaveBeenCalledWith(expect.objectContaining({ message: '来源暂时封禁' }))
+    expect(context.__scope.fail).not.toHaveBeenCalled()
+    expect(transaction.archiveImport.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: 'PAUSED', errorCode: 'REMOTE_RATE_LIMITED' })
+    }))
+  })
+
   it('atomically pauses a running import when provider action is required', async () => {
     const transaction = createTransaction()
     transaction.archiveImport.findUnique.mockResolvedValue({

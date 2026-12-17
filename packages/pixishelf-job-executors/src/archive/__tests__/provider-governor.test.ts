@@ -58,6 +58,50 @@ describe('InMemoryArchiveProviderGovernor', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('paces EH downloads across jobs and rests after 100 requests without blocking other providers', async () => {
+    let clock = 0
+    const db = database()
+    const governor = new InMemoryArchiveProviderGovernor(db as unknown as PrismaClient, {
+      now: () => new Date(clock),
+      sleep: async (delay) => {
+        clock += delay
+      },
+      random: () => 0
+    })
+    const signal = new AbortController().signal
+    for (let i = 0; i < 100; i++) {
+      governor.release(await governor.acquire('e-hentai', 'DOWNLOAD', signal))
+      expect(clock).toBe(i * 1_500)
+    }
+    const batchEnd = clock
+    governor.release(await governor.acquire('other', 'DOWNLOAD', signal))
+    expect(clock).toBe(batchEnd)
+    governor.release(await governor.acquire('e-hentai', 'RESOLVE', signal))
+    expect(clock).toBe(batchEnd + 250)
+    governor.release(await governor.acquire('e-hentai', 'DOWNLOAD', signal))
+    expect(clock).toBe(batchEnd + 60_000)
+    expect(db.$executeRawUnsafe).not.toHaveBeenCalled()
+  })
+
+  it('shares EH request spacing across concurrent callers and cancels waiting requests', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const governor = new InMemoryArchiveProviderGovernor(database() as unknown as PrismaClient)
+    const controller = new AbortController()
+    const starts: number[] = []
+    const requests = Array.from({ length: 4 }, async () => {
+      const permit = await governor.acquire('e-hentai', 'DOWNLOAD', controller.signal, { maxConcurrentDownloads: 8 })
+      starts.push(Date.now())
+      governor.release(permit)
+    })
+    const results = Promise.allSettled(requests)
+    await vi.advanceTimersByTimeAsync(3_001)
+    controller.abort()
+    expect(starts).toEqual([0, 1_500, 3_000])
+    expect((await results).filter((r) => r.status === 'rejected')).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('keeps capacity until release while allowing resolver and search requests', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
@@ -362,6 +406,82 @@ describe('GovernedArchiveProviderRegistry', () => {
 
     expect(governor.release).toHaveBeenCalledOnce()
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('persists the HTTP 200 ban deadline without requesting the image or leaking HTML', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const http = {
+      text: vi.fn(
+        async () =>
+          '<html><body>This IP address has been temporarily banned due to an excessive request rate. This ban expires in 20 hours and 35 minutes.</body></html>'
+      ),
+      request: vi.fn()
+    }
+    const governor = createGovernor()
+    const provider = new GovernedArchiveProviderRegistry(
+      new DefaultArchiveMediaProviderRegistry([new EHentaiProvider(http as never)]),
+      governor
+    ).get('e-hentai')
+    await expect(provider.openMedia(mediaItem(), { quality: 'DISPLAY' })).rejects.toMatchObject({
+      code: 'REMOTE_RATE_LIMITED',
+      pause: true,
+      stage: 'SOURCE_PAGE',
+      httpStatus: 200
+    })
+    expect(governor.penalize).toHaveBeenCalledExactlyOnceWith('e-hentai', 'REMOTE_RATE_LIMITED', new Date(74_100_000))
+    expect(http.request).not.toHaveBeenCalled()
+    expect(governor.release).toHaveBeenCalledOnce()
+  })
+
+  it('pauses on five consecutive missing image links but resets after successful parsing', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const http = {
+      text: vi.fn(async () => '<html>unrecognized</html>'),
+      request: vi.fn(async () => ({
+        status: 200,
+        headers: {},
+        stream: new PassThrough(),
+        url: 'https://ehgt.org/file.jpg'
+      }))
+    }
+    const governor = createGovernor()
+    const registry = new GovernedArchiveProviderRegistry(
+      new DefaultArchiveMediaProviderRegistry([new EHentaiProvider(http as never)]),
+      governor
+    )
+    const open = () => registry.get('e-hentai').openMedia(mediaItem(), { quality: 'DISPLAY' })
+    for (let i = 0; i < 4; i++) await expect(open()).rejects.toMatchObject({ pause: false })
+    http.text.mockResolvedValueOnce('<img id="img" src="https://ehgt.org/file.jpg">')
+    const media = await open()
+    media.stream.destroy()
+    for (let i = 0; i < 4; i++) await expect(open()).rejects.toMatchObject({ pause: false })
+    expect(governor.penalize).not.toHaveBeenCalled()
+    await expect(open()).rejects.toMatchObject({ code: 'REMOTE_RESPONSE_INVALID', pause: true, stage: 'SOURCE_PAGE' })
+    expect(governor.penalize).toHaveBeenCalledExactlyOnceWith(
+      'e-hentai',
+      'REMOTE_RESPONSE_INVALID',
+      new Date(1_800_000)
+    )
+  })
+
+  it.each([
+    ['REMOTE_RATE_LIMITED', null, 900_000],
+    ['REMOTE_QUOTA_EXCEEDED', null, 900_000],
+    ['REMOTE_RATE_LIMITED', 3_600_000, 3_600_000]
+  ] as const)('respects EH %s with retry-after %s', async (code, retryAfterMs, expected) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const error = new ArchiveExecutorError(code, 'slow down', { pause: true, recoverable: true, retryAfterMs })
+    const http = { text: vi.fn().mockRejectedValue(error) }
+    const governor = createGovernor()
+    const provider = new GovernedArchiveProviderRegistry(
+      new DefaultArchiveMediaProviderRegistry([new EHentaiProvider(http as never)]),
+      governor
+    ).get('e-hentai')
+    await expect(provider.openMedia(mediaItem(), { quality: 'DISPLAY' })).rejects.toMatchObject({ code, pause: true })
+    expect(governor.penalize).toHaveBeenCalledExactlyOnceWith('e-hentai', code, new Date(expected))
   })
 
   it('records a nested 509 quota penalty even when the provider wraps it as original unavailable', async () => {

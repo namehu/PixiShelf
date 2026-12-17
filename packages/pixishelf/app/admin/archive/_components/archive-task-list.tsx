@@ -271,6 +271,16 @@ function TaskIdentity({ task, onViewItems }: { task: ArchiveTaskOutput; onViewIt
       <p className="text-xs text-muted-foreground">
         {task.sourceSizeBytes ? `原站整部 ${formatArchiveSourceSize(task.sourceSizeBytes)}` : '原站整部大小未知'}
       </p>
+      {task.providerCooldownUntil && (
+        <p className="text-xs text-warning">
+          来源冷却中，预计 {formatTaskTime(task.providerCooldownUntil)} 后自动排队下载
+        </p>
+      )}
+      {archiveTaskDisplayStatus(task) === 'PAUSED' && task.errorMessage && (
+        <PrivacySensitiveText className="break-words text-xs text-warning [overflow-wrap:anywhere]">
+          {task.errorMessage}
+        </PrivacySensitiveText>
+      )}
       {archiveTaskDisplayStatus(task) === 'FAILED' && (
         <div className="flex flex-col gap-1 text-xs text-destructive">
           {task.errorMessage && (

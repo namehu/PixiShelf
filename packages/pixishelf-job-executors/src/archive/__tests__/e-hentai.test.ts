@@ -630,6 +630,182 @@ describe('EHentaiProvider uploader scan', () => {
   })
 })
 
+describe('EHentaiProvider IP ban pages', () => {
+  const notice = 'This IP address has been temporarily banned due to an excessive request rate.'
+  const sourcePageUrl = 'https://e-hentai.org/s/pagetoken/123-1'
+  const item = { index: 0, sourcePageUrl, locator: {}, expectedFilename: '0001' }
+  const searchInput = {
+    identityKind: 'NAME' as const,
+    identityValue: 'alice',
+    cursor: null,
+    stopAtExternalId: null,
+    limit: 1
+  }
+
+  function observeGovernedErrors(errors: unknown[]) {
+    return async <T>(operation: () => Promise<T>) => {
+      try {
+        return await operation()
+      } catch (error) {
+        errors.push(error)
+        throw error
+      }
+    }
+  }
+
+  it('reports an HTTP 200 ban to the download governor before requesting media, with Beijing time', async () => {
+    const time = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-17T00:00:00Z'))
+    const http = {
+      text: vi
+        .fn()
+        .mockResolvedValue(
+          `<html><head><title>E-Hentai</title></head><body>${notice}<br>` +
+            'Client details must not be echoed.<br>This ban expires in 20 hours and 35 minutes.</body></html>'
+        ),
+      request: vi.fn()
+    }
+    const errors: unknown[] = []
+    try {
+      await expect(
+        new EHentaiProvider(http as never).openMedia(item, {
+          quality: 'DISPLAY',
+          runDownloadRequest: observeGovernedErrors(errors)
+        })
+      ).rejects.toMatchObject({ code: 'REMOTE_RATE_LIMITED' })
+      expect(errors).toEqual([
+        expect.objectContaining({
+          code: 'REMOTE_RATE_LIMITED',
+          recoverable: true,
+          pause: true,
+          retryAfterMs: 74_100_000,
+          httpStatus: 200,
+          stage: 'SOURCE_PAGE',
+          remoteHost: 'e-hentai.org:443',
+          message: expect.stringContaining('北京时间）：2026/12/18 04:35:00')
+        })
+      ])
+      expect((errors[0] as Error).message).not.toContain('Client details')
+      expect(http.request).not.toHaveBeenCalled()
+    } finally {
+      time.mockRestore()
+    }
+  })
+
+  it.each([
+    ['The ban expires in 1 day, 2 hours, 3 minutes, and 4 seconds.', 93_784_000],
+    ['This ban expires in 1 second.', 1_000],
+    ['The ban expires in 1&nbsp;hour and 1 minute.', 3_660_000],
+    ['The ban expires in 3 days and sometime later.', 86_400_000],
+    ['', 86_400_000]
+  ])('handles the duration in %j', async (duration, retryAfterMs) => {
+    const text = vi.fn().mockResolvedValue(`Your IP address has been temporarily banned. ${duration}`)
+    await expect(new EHentaiProvider({ text } as never).openMedia(item, { quality: 'DISPLAY' })).rejects.toMatchObject({
+      code: 'REMOTE_RATE_LIMITED',
+      retryAfterMs,
+      httpStatus: 200
+    })
+  })
+
+  it('recognizes a short unpunctuated notice immediately followed by its expiry', async () => {
+    const text = vi.fn().mockResolvedValue('Your IP is temporarily banned<br>This ban expires in 2 minutes')
+    await expect(new EHentaiProvider({ text } as never).openMedia(item, { quality: 'DISPLAY' })).rejects.toMatchObject({
+      code: 'REMOTE_RATE_LIMITED',
+      retryAfterMs: 120_000
+    })
+  })
+
+  it('recognizes a ban during a governed broken-image reload', async () => {
+    const http = {
+      text: vi
+        .fn()
+        .mockResolvedValueOnce('<a id="loadfail" onclick="return nl(\'45084-497100\')">Reload</a>')
+        .mockResolvedValue(`${notice} The ban expires in 5 minutes.`),
+      request: vi.fn()
+    }
+    const errors: unknown[] = []
+    await expect(
+      new EHentaiProvider(http as never).openMedia(item, {
+        quality: 'DISPLAY',
+        reloadMedia: true,
+        runDownloadRequest: observeGovernedErrors(errors)
+      })
+    ).rejects.toMatchObject({ code: 'REMOTE_RATE_LIMITED', retryAfterMs: 300_000 })
+    expect(http.text).toHaveBeenLastCalledWith(`${sourcePageUrl}?nl=45084-497100`, expect.any(Object))
+    expect(errors).toEqual([expect.objectContaining({ code: 'REMOTE_RATE_LIMITED' })])
+    expect(http.request).not.toHaveBeenCalled()
+  })
+
+  it('recognizes a ban during a governed gallery resolution', async () => {
+    const errors: unknown[] = []
+    const http = {
+      text: vi.fn().mockResolvedValue(notice),
+      json: vi.fn().mockResolvedValue({ gmetadata: [{ gid: 123, token: 'token', filecount: '1' }] })
+    }
+    await expect(
+      new EHentaiProvider(http as never).resolve('https://e-hentai.org/g/123/token/', {
+        runResolveRequest: observeGovernedErrors(errors)
+      })
+    ).rejects.toMatchObject({ code: 'REMOTE_RATE_LIMITED', stage: 'SOURCE_PAGE' })
+    expect(errors).toEqual([expect.objectContaining({ code: 'REMOTE_RATE_LIMITED' })])
+  })
+
+  it.each(['UPLOADER_SEARCH', 'UPLOADER_METADATA'])(
+    'recognizes a ban in the governed %s HTML request',
+    async (stage) => {
+      const errors: unknown[] = []
+      const http = {
+        text: vi.fn().mockResolvedValue(notice),
+        json: vi
+          .fn()
+          .mockResolvedValue({
+            gmetadata: [{ gid: 123, token: 'token', title: 'Gallery', uploader: 'alice', filecount: '1', tags: [] }]
+          })
+      }
+      if (stage === 'UPLOADER_METADATA') {
+        http.text.mockResolvedValueOnce('<a href="https://e-hentai.org/g/123/token/">Gallery</a>')
+      }
+      await expect(
+        new EHentaiProvider(http as never).scanUploader(searchInput, {
+          runSearchRequest: observeGovernedErrors(errors)
+        })
+      ).rejects.toMatchObject({ code: 'REMOTE_RATE_LIMITED', stage })
+      expect(errors).toEqual([expect.objectContaining({ code: 'REMOTE_RATE_LIMITED', stage })])
+    }
+  )
+
+  it('does not interpret a gallery title or quoted text as a ban', async () => {
+    const url = 'https://cdn.hath.network/image.jpg'
+    const stream = Readable.from([Buffer.from('unchanged')])
+    const http = {
+      text: vi
+        .fn()
+        .mockResolvedValue(
+          `<html><head><title>${notice}</title></head><body><blockquote>${notice}</blockquote><h1>Gallery</h1>` +
+            `<img id="img" src="${url}"></body></html>`
+        ),
+      request: vi.fn().mockResolvedValue({ status: 200, headers: {}, stream, url })
+    }
+    const media = await new EHentaiProvider(http as never).openMedia(item, { quality: 'DISPLAY' })
+    expect(media.stream).toBe(stream)
+  })
+
+  it('leaves an ordinary missing media URL recoverable and adds a distinct decision without assuming HTTP 200', async () => {
+    const http = {
+      text: vi.fn().mockResolvedValue('<p>Please wait. The ban expires in 15 seconds.</p>'),
+      request: vi.fn()
+    }
+    await expect(new EHentaiProvider(http as never).openMedia(item, { quality: 'DISPLAY' })).rejects.toMatchObject({
+      code: 'REMOTE_RESPONSE_INVALID',
+      decisionCode: 'MISSING_MEDIA_URL',
+      recoverable: true,
+      pause: false,
+      httpStatus: null,
+      stage: 'SOURCE_PAGE'
+    })
+    expect(http.request).not.toHaveBeenCalled()
+  })
+})
+
 describe('EHentaiProvider pure source identity', () => {
   it.each([
     'https://e-hentai.org/g/123/token/',

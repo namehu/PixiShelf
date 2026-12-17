@@ -764,6 +764,48 @@ describePostgres('PostgresQueueRepository integration', () => {
     await repository.complete(fence(claimed!))
   })
 
+  it('holds only the cooled provider downloads without consuming attempts until the deadline', async () => {
+    const repository = createRepository(clock)
+    const providerKey = randomUUID()
+    const download: WorkerCapability[] = [
+      { jobType: 'ARCHIVE_DOWNLOAD', executionLane: 'ARCHIVE_DOWNLOAD', definitionVersions: [1] }
+    ]
+    const publish: WorkerCapability[] = [
+      { jobType: 'ARCHIVE_PUBLISH', executionLane: 'BACKGROUND_WRITER', definitionVersions: [1] }
+    ]
+    const cooled = await seedJob({ type: 'ARCHIVE_DOWNLOAD', executionLane: 'ARCHIVE_DOWNLOAD', effectivePriority: 1 })
+    const other = await seedJob({ type: 'ARCHIVE_DOWNLOAD', executionLane: 'ARCHIVE_DOWNLOAD', effectivePriority: 2 })
+    const publishing = await seedJob({ type: 'ARCHIVE_PUBLISH', effectivePriority: 1 })
+    for (const jobId of [cooled, other, publishing]) {
+      const id = await seedArchiveImport(jobId, { cleanupRequestedAt: null })
+      await client().archiveImport.update({
+        where: { id },
+        data: { phase: jobId === publishing ? 'PUBLISH' : 'DOWNLOAD', providerKey: jobId === other ? 'other' : providerKey }
+      })
+    }
+    const penaltyUntil = new Date(clock.now().getTime() + 60_000)
+    await client().archiveProviderThrottle.create({ data: { providerKey, nextRequestAt: penaltyUntil, penaltyUntil } })
+    try {
+      const otherClaim = await repository.claim('other-worker', download)
+      expect(otherClaim?.id).toBe(other)
+      await repository.complete(fence(otherClaim!))
+      const publishClaim = await repository.claim('publish-worker', publish)
+      expect(publishClaim?.id).toBe(publishing)
+      await repository.complete(fence(publishClaim!))
+      clock.advance(59_999)
+      expect(await repository.claim('cooling-worker', download)).toBeNull()
+      expect(await client().systemJob.findUniqueOrThrow({ where: { id: cooled } })).toMatchObject({
+        status: 'PENDING', attempt: 0
+      })
+      clock.advance(1)
+      const resumed = await repository.claim('cooled-worker', download)
+      expect(resumed?.id).toBe(cooled)
+      await repository.complete(fence(resumed!))
+    } finally {
+      await client().archiveProviderThrottle.delete({ where: { providerKey } })
+    }
+  })
+
   it('lets cleanup maintenance bypass a higher-priority archive import until its cleanup intent clears', async () => {
     const importJobId = await seedJob({ type: 'ARCHIVE_IMPORT', effectivePriority: 10 })
     const archiveImportId = await seedArchiveImport(importJobId, { cleanupRequestedAt: clock.now() })
@@ -2181,7 +2223,7 @@ function fence(job: ClaimedJob) {
 
 async function seedJob(input: {
   type: string
-  executionLane?: 'ARCHIVE_RESOLVE' | 'BACKGROUND_WRITER'
+  executionLane?: 'ARCHIVE_RESOLVE' | 'BACKGROUND_WRITER' | 'ARCHIVE_DOWNLOAD'
   definitionVersion?: number
   effectivePriority: number
   maxAttempts?: number

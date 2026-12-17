@@ -31,6 +31,30 @@ describe('PostgresQueueRepository claim contract', () => {
     expect(candidateQuery).toContain('archive_import."cleanupRequestedAt" IS NOT NULL')
   })
 
+  it('cancels a queued download without consulting provider cooldowns', async () => {
+    const query = vi.fn<QueueSqlExecutor['$queryRawUnsafe']>().mockImplementation(async (sql) => {
+      if (sql.startsWith('SELECT type')) return [{ type: 'ARCHIVE_DOWNLOAD' }]
+      if (sql.includes('"cancelRequestedAt" = COALESCE')) {
+        return [{ id: 'download-1', status: 'CANCELLED', attempt: 0, workerId: null }]
+      }
+      return []
+    })
+    const execute = vi.fn<QueueSqlExecutor['$executeRawUnsafe']>().mockResolvedValue(1)
+    const transaction: QueueSqlExecutor = {
+      $queryRawUnsafe: query as QueueSqlExecutor['$queryRawUnsafe'],
+      $executeRawUnsafe: execute
+    }
+    const database: QueueDatabase = { ...transaction, $transaction: (operation) => operation(transaction) }
+
+    await expect(new PostgresQueueRepository(database).requestCancellation('download-1')).resolves.toEqual({
+      jobId: 'download-1',
+      status: 'CANCELLED'
+    })
+    for (const [sql] of [...query.mock.calls, ...execute.mock.calls]) {
+      expect(sql).not.toContain('archive_provider_throttles')
+    }
+  })
+
   it('returns the durable progress checkpoint with a claimed job', async () => {
     let claimQuery = ''
     const transaction: QueueSqlExecutor = {

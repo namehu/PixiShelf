@@ -51,6 +51,27 @@ const task = {
 } as unknown as ComponentProps<typeof ArchiveTaskCard>['task']
 
 describe('archive task layout interactions', () => {
+  it('distinguishes a manual resume after a ban from a queued download waiting for cooldown', () => {
+    const renderTask = (changes: Partial<typeof task>) => (
+      <ArchiveTaskCard
+        task={{ ...task, ...changes }}
+        selected={false}
+        pendingActions={new Set()}
+        onToggle={vi.fn()}
+        onViewItems={vi.fn()}
+        onAction={vi.fn()}
+      />
+    )
+    const message = '出口 IP 暂时封禁，预计恢复时间（北京时间）：2026/12/18 08:18:00。'
+    const view = render(renderTask({ status: 'PAUSED', systemJobStatus: 'PAUSED', errorMessage: message }))
+    expect(screen.getByText(message)).toBeTruthy()
+    view.rerender(
+      renderTask({ status: 'PENDING', systemJobStatus: 'PENDING', providerCooldownUntil: '2026-12-18T00:18:00Z' })
+    )
+    expect(screen.queryByText(message)).toBeNull()
+    expect(screen.getByText(/来源冷却中.*自动排队下载/)).toBeTruthy()
+  })
+
   it('opens artist details from names and keeps editing inside the task menu', async () => {
     render(
       <ArchiveTaskCard

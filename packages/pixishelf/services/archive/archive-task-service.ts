@@ -153,10 +153,28 @@ export async function listArchiveTasks(
   const hasMore = records.length > parsed.limit
   const visible = hasMore ? records.slice(0, parsed.limit) : records
   const last = visible.at(-1)
-  const creators = await measureArchiveReadPhase('tasks.creators', () => archiveTaskCreatorSummaries(database, visible))
+  const waiting = visible.filter(
+    (task) => task.phase !== 'PUBLISH' && ['PENDING', 'RETRY_WAIT'].includes(task.systemJob.status)
+  )
+  const [creators, cooldowns] = await Promise.all([
+    measureArchiveReadPhase('tasks.creators', () => archiveTaskCreatorSummaries(database, visible)),
+    waiting.length
+      ? database.archiveProviderThrottle.findMany({
+          where: {
+            providerKey: { in: [...new Set(waiting.map((task) => task.providerKey))] },
+            penaltyUntil: { gt: dependencies.now?.() ?? new Date() }
+          },
+          select: { providerKey: true, penaltyUntil: true }
+        })
+      : []
+  ])
+  const cooldownByProvider = new Map(cooldowns.map(({ providerKey, penaltyUntil }) => [providerKey, penaltyUntil]))
   return measureArchiveReadPhase('tasks.serialize', () => ({
     items: visible.map((task, index) => ({
       ...serializeTask(task),
+      ...(waiting.includes(task) && cooldownByProvider.has(task.providerKey)
+        ? { providerCooldownUntil: cooldownByProvider.get(task.providerKey) }
+        : {}),
       ...creators[index]!,
       creatorEditBlockedReason: task.cleanupRequestedAt
         ? '归档任务正在清理，请稍后重试。'

@@ -46,9 +46,18 @@ export interface InMemoryArchiveProviderGovernorOptions {
 
 type ProviderState = {
   nextRequestAt: number
+  nextDownloadAt: number
+  downloadRequests: number
   penaltyUntil: number
   downloads: Set<string>
 }
+
+// Page lookups, refreshes and media streams each consume a request, not one per image.
+const EH_DOWNLOAD_INTERVAL_MS = 1_500
+const EH_BATCH_REQUESTS = 100
+const EH_BATCH_REST_MS = 60_000
+const MISSING_MEDIA_LIMIT = 5
+const MISSING_MEDIA_COOLDOWN_MS = 30 * 60_000
 
 const governors = new WeakMap<PrismaClient, InMemoryArchiveProviderGovernor>()
 
@@ -108,6 +117,8 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
         }
         // Longer delays overflow Node's timer and become a 1ms busy loop.
         await this.sleep(Math.min(state.penaltyUntil - now, 2_147_483_647), signal)
+      } else if (requestClass === 'DOWNLOAD' && state.nextDownloadAt > now) {
+        await this.sleep(state.nextDownloadAt - now, signal)
       } else if (state.nextRequestAt > now) {
         await this.sleep(state.nextRequestAt - now, signal)
       } else if (requestClass === 'DOWNLOAD' && state.downloads.size >= capacity) {
@@ -122,7 +133,14 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
             : this.minimumIntervalMs +
               Math.floor(this.random() * (this.maximumIntervalMs - this.minimumIntervalMs + 1)))
         const permit = { id: randomUUID(), providerKey, requestClass }
-        if (requestClass === 'DOWNLOAD') state.downloads.add(permit.id)
+        if (requestClass === 'DOWNLOAD') {
+          state.downloads.add(permit.id)
+          if (providerKey === 'e-hentai') {
+            state.downloadRequests += 1
+            state.nextDownloadAt =
+              now + (state.downloadRequests % EH_BATCH_REQUESTS === 0 ? EH_BATCH_REST_MS : EH_DOWNLOAD_INTERVAL_MS)
+          }
+        }
         return permit
       }
     }
@@ -135,7 +153,7 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
   private stateFor(providerKey: string) {
     let state = this.states.get(providerKey)
     if (!state) {
-      state = { nextRequestAt: 0, penaltyUntil: 0, downloads: new Set() }
+      state = { nextRequestAt: 0, nextDownloadAt: 0, downloadRequests: 0, penaltyUntil: 0, downloads: new Set() }
       this.states.set(providerKey, state)
     }
     return state
@@ -219,6 +237,7 @@ export class GovernedArchiveProviderRegistry implements ArchiveUploaderProviderR
 }
 
 class GovernedArchiveProvider implements ArchiveUploaderProvider {
+  private missingMediaCount = 0
   readonly key: string
   readonly requestGovernance = 'PER_REQUEST' as const
   constructor(
@@ -307,6 +326,8 @@ class GovernedArchiveProvider implements ArchiveUploaderProvider {
         signal: linked.controller.signal,
         runDownloadRequest: (operation) => this.runWithPermit('DOWNLOAD', linked.controller, operation, acquireOptions),
         runDownloadStreamRequest: async (operation) => {
+          // A valid source page ends the streak even if the CDN subsequently fails.
+          this.missingMediaCount = 0
           const response = await this.runWithStreamPermit(linked.controller, operation, linked.dispose, acquireOptions)
           governedStream.value = response.stream
           return response
@@ -323,6 +344,26 @@ class GovernedArchiveProvider implements ArchiveUploaderProvider {
     } catch (error) {
       if (governedStream.value) governedStream.value.destroy(toError(error))
       else linked.dispose()
+      if (error instanceof ArchiveExecutorError && error.decisionCode === 'MISSING_MEDIA_URL') {
+        this.missingMediaCount += 1
+        if (this.missingMediaCount >= MISSING_MEDIA_LIMIT) {
+          this.missingMediaCount = 0
+          const until = new Date(Date.now() + MISSING_MEDIA_COOLDOWN_MS)
+          await this.governor.penalize(this.key, error.code, until)
+          throw new ArchiveExecutorError(
+            error.code,
+            `连续 ${MISSING_MEDIA_LIMIT} 次无法解析图片地址，同来源下载已暂停 30 分钟。请检查原站页面后继续。`,
+            {
+              cause: error,
+              recoverable: true,
+              pause: true,
+              stage: error.stage,
+              remoteHost: error.remoteHost,
+              retryAfterMs: MISSING_MEDIA_COOLDOWN_MS
+            }
+          )
+        }
+      }
       throw error
     }
   }
@@ -375,7 +416,7 @@ class GovernedArchiveProvider implements ArchiveUploaderProvider {
   private async applyPenalty(error: unknown) {
     const classified = findProviderLimitError(error) ?? toArchiveExecutorError(error)
     if (!['REMOTE_RATE_LIMITED', 'REMOTE_QUOTA_EXCEEDED'].includes(classified.code)) return
-    const delayMs = classified.retryAfterMs ?? 30_000
+    const delayMs = classified.retryAfterMs ?? (this.key === 'e-hentai' ? 15 * 60_000 : 30_000)
     await this.governor.penalize(this.key, classified.code, new Date(Date.now() + delayMs))
   }
 }

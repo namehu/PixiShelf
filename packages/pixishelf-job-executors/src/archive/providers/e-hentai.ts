@@ -8,7 +8,7 @@ import {
 } from '@pixishelf/job-contracts'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
-import { ArchiveError, withArchiveErrorContext } from '../errors.ts'
+import { ArchiveError, withArchiveErrorContext, type ArchiveErrorStage } from '../errors.ts'
 import { SafeHttpClient, assertSuccessStatus, remoteHostForUrl } from '../safe-http.ts'
 import { isEhOriginalEndpoint, parseEhDeliveryUrl, parseEhOriginalClaim } from '../eh-quality.ts'
 import type {
@@ -38,6 +38,15 @@ const MAX_SEARCH_PAGE_ITEMS = 10_000
 const MAX_SEARCH_CURSOR_LENGTH = 400_000
 const MAX_GDATA_ITEMS = 25
 const HATH_NETWORK_SUFFIX = 'hath.network'
+const IP_BAN_HTML_LIMIT = 16 * 1024
+const IP_BAN_FALLBACK_MS = 24 * 60 * 60 * 1000
+const BAN_DURATION_UNITS = { day: 86_400_000, hour: 3_600_000, minute: 60_000, second: 1_000 }
+const beijingTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hourCycle: 'h23'
+})
 
 interface EhGalleryMetadata {
   gid: number
@@ -224,7 +233,7 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
       }
       visitedPages.add(cursor.url)
       const html = await runSearchRequest(context, () =>
-        this.http.text(cursor.url, {
+        readEhHtml(this.http, cursor.url, 'UPLOADER_SEARCH', {
           ...(context.signal ? { signal: context.signal } : {}),
           maxBytes: 8 * 1024 * 1024
         })
@@ -336,7 +345,7 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
     try {
       context.onPhase?.('RESOLVING_SOURCE_PAGE')
       html = await runDownloadRequest(context, () =>
-        this.http.text(item.sourcePageUrl, {
+        readEhHtml(this.http, item.sourcePageUrl, 'SOURCE_PAGE', {
           ...(context.signal ? { signal: context.signal } : {}),
           maxBytes: 4 * 1024 * 1024,
           headers: { referer: item.sourcePageUrl }
@@ -346,7 +355,7 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
         const reloadUrl = brokenImageReloadUrl(html, item.sourcePageUrl)
         if (reloadUrl) {
           html = await runDownloadRequest(context, () =>
-            this.http.text(reloadUrl, {
+            readEhHtml(this.http, reloadUrl, 'SOURCE_PAGE', {
               ...(context.signal ? { signal: context.signal } : {}),
               maxBytes: 4 * 1024 * 1024,
               headers: { referer: item.sourcePageUrl }
@@ -388,6 +397,7 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
     if (!selectedUrl) {
       throw new ArchiveError('REMOTE_RESPONSE_INVALID', '无法从 E-Hentai 图片页解析媒体地址', {
         recoverable: true,
+        decisionCode: 'MISSING_MEDIA_URL',
         stage: 'SOURCE_PAGE',
         remoteHost: remoteHostForUrl(new URL(item.sourcePageUrl))
       })
@@ -588,7 +598,7 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
       const galleryPage = new URL(canonicalUrl)
       if (page > 0) galleryPage.searchParams.set('p', String(page))
       const html = await runResolveRequest(context, () =>
-        this.http.text(galleryPage.toString(), {
+        readEhHtml(this.http, galleryPage.toString(), 'SOURCE_PAGE', {
           ...(context.signal ? { signal: context.signal } : {}),
           maxBytes: 8 * 1024 * 1024
         })
@@ -613,6 +623,49 @@ export class EHentaiProvider implements ArchiveUploaderProvider {
     }
     return ordered
   }
+}
+
+async function readEhHtml(
+  http: Pick<SafeHttpClient, 'text'>,
+  url: string,
+  stage: ArchiveErrorStage,
+  options: Parameters<SafeHttpClient['text']>[1]
+): Promise<string> {
+  const html = await http.text(url, options)
+  const ban = ehIpBanError(html.slice(0, IP_BAN_HTML_LIMIT), url, stage)
+  if (ban) throw ban
+  return html
+}
+
+function ehIpBanError(body: string, url: string, stage: ArchiveErrorStage): ArchiveError | null {
+  const html = body.replace(/<!--[\s\S]*?-->|<(head|script|style|blockquote|q)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+  const text = cleanText(
+    (html.match(/<body\b[^>]*>([\s\S]*)/i)?.[1] ?? html)
+      .replace(/<!doctype\b[^>]*>|<\/?[a-z][^>]*>/gi, ' ')
+      .replace(/&(?:nbsp|#160|#xa0);/gi, ' ')
+  )
+  const notice =
+    /^(?:this|your) ip(?: address)? (?:has been|is|was) temporarily banned(?:(?: due to| for) (?:an )?excessive (?:request rate|requests))?(?:\s*[.!](?=\s|$)|(?= (?:this|the) ban expires in\b)|$)/i
+  if (!notice.test(text)) return null
+
+  const duration = /\b(?:this|the) ban expires in ([^.!]+)(?:[.!]|$)/i.exec(text)?.[1] ?? ''
+  const terms = /(\d+)\s+(day|hour|minute|second)s?\b/gi
+  let reportedMs = 0
+  if (/^#(?:(?:,? and |, ?| )#)*$/i.test(duration.replace(terms, '#').trim())) {
+    for (const [, count, unit] of duration.matchAll(terms)) {
+      reportedMs += Number(count) * BAN_DURATION_UNITS[unit!.toLowerCase() as keyof typeof BAN_DURATION_UNITS]
+    }
+  }
+  const now = Date.now()
+  const hasDuration = reportedMs > 0 && Number.isFinite(new Date(now + reportedMs).getTime())
+  const retryAfterMs = hasDuration ? reportedMs : IP_BAN_FALLBACK_MS
+  const recovery = beijingTime.format(now + retryAfterMs)
+  const estimate = hasDuration ? '' : '（未识别到期限，按 24 小时估算）'
+  return new ArchiveError(
+    'REMOTE_RATE_LIMITED',
+    `E-Hentai 因请求过于频繁暂时封禁当前出口 IP。预计恢复时间（北京时间）：${recovery}${estimate}。`,
+    { pause: true, recoverable: true, retryAfterMs, httpStatus: 200, stage, remoteHost: remoteHostForUrl(new URL(url)) }
+  )
 }
 
 async function runResolveRequest<T>(context: ArchiveProviderContext, operation: () => Promise<T>): Promise<T> {
@@ -973,7 +1026,7 @@ async function discoverUploaderUidFromGallery(
   context: ArchiveUploaderScanContext
 ): Promise<string | null> {
   const html = await runSearchRequest(context, () =>
-    http.text(canonicalUrl, {
+    readEhHtml(http, canonicalUrl, 'UPLOADER_METADATA', {
       ...(context.signal ? { signal: context.signal } : {}),
       maxBytes: 8 * 1024 * 1024
     })
