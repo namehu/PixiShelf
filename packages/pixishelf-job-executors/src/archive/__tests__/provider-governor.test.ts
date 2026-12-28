@@ -58,7 +58,7 @@ describe('InMemoryArchiveProviderGovernor', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('paces EH downloads across jobs and rests after 100 requests without blocking other providers', async () => {
+  it('paces EH downloads beyond 100 requests while keeping other request intervals', async () => {
     let clock = 0
     const db = database()
     const governor = new InMemoryArchiveProviderGovernor(db as unknown as PrismaClient, {
@@ -66,27 +66,24 @@ describe('InMemoryArchiveProviderGovernor', () => {
       sleep: async (delay) => {
         clock += delay
       },
-      random: () => 0
+      random: () => 0.5
     })
     const signal = new AbortController().signal
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 101; i++) {
       governor.release(await governor.acquire('e-hentai', 'DOWNLOAD', signal))
-      expect(clock).toBe(i * 1_500)
     }
-    const batchEnd = clock
+    expect(clock).toBe(75_000)
     governor.release(await governor.acquire('other', 'DOWNLOAD', signal))
-    expect(clock).toBe(batchEnd)
+    expect(clock).toBe(75_000)
     governor.release(await governor.acquire('e-hentai', 'RESOLVE', signal))
-    expect(clock).toBe(batchEnd + 250)
-    governor.release(await governor.acquire('e-hentai', 'DOWNLOAD', signal))
-    expect(clock).toBe(batchEnd + 60_000)
+    expect(clock).toBe(75_375)
     expect(db.$executeRawUnsafe).not.toHaveBeenCalled()
   })
 
   it('shares EH request spacing across concurrent callers and cancels waiting requests', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
-    const governor = new InMemoryArchiveProviderGovernor(database() as unknown as PrismaClient)
+    const governor = new InMemoryArchiveProviderGovernor(database() as unknown as PrismaClient, { random: () => 0 })
     const controller = new AbortController()
     const starts: number[] = []
     const requests = Array.from({ length: 4 }, async () => {
@@ -95,9 +92,9 @@ describe('InMemoryArchiveProviderGovernor', () => {
       governor.release(permit)
     })
     const results = Promise.allSettled(requests)
-    await vi.advanceTimersByTimeAsync(3_001)
+    await vi.advanceTimersByTimeAsync(1_501)
     controller.abort()
-    expect(starts).toEqual([0, 1_500, 3_000])
+    expect(starts).toEqual([0, 750, 1_500])
     expect((await results).filter((r) => r.status === 'rejected')).toHaveLength(1)
     expect(vi.getTimerCount()).toBe(0)
   })
@@ -162,25 +159,25 @@ describe('InMemoryArchiveProviderGovernor', () => {
     }
   )
 
-  it('applies a newly received cooldown to requests already waiting for their interval', async () => {
+  it('applies a newly received cooldown to EH downloads already waiting for their interval', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
     const db = database()
     const governor = new InMemoryArchiveProviderGovernor(db as unknown as PrismaClient, { random: () => 0 })
     const signal = new AbortController().signal
-    governor.release(await governor.acquire('test', 'DOWNLOAD', signal))
+    governor.release(await governor.acquire('e-hentai', 'DOWNLOAD', signal))
     let startedAt: number | undefined
-    const waiting = governor.acquire('test', 'DOWNLOAD', signal).then((permit) => {
+    const waiting = governor.acquire('e-hentai', 'DOWNLOAD', signal).then((permit) => {
       startedAt = Date.now()
       return permit
     })
     await vi.advanceTimersByTimeAsync(100)
-    await governor.penalize('test', 'REMOTE_RATE_LIMITED', new Date(1_000))
+    await governor.penalize('e-hentai', 'REMOTE_RATE_LIMITED', new Date(1_000))
     await vi.advanceTimersByTimeAsync(899)
     expect(startedAt).toBeUndefined()
     await vi.advanceTimersByTimeAsync(1)
-    governor.release(await waiting)
     expect(startedAt).toBe(1_000)
+    governor.release(await waiting)
     expect(db.$executeRawUnsafe).toHaveBeenCalledOnce()
   })
 

@@ -60,13 +60,13 @@ DOWNLOAD 阶段的整项重试、单张重试和继续共用轻量控制服务�
 
 ### 原站请求的内存限速
 
-2026-12-17 局部核验：[请求控制器](../../packages/pixishelf-job-executors/src/archive/provider-governor.ts)在单 Worker 内按来源共享请求间隔。一般请求间隔 250～500 ms，SEARCH 后保留 3 秒。E-Hentai 下载请求另设最小间隔 1.5 秒，每 100 次下载请求后休息 60 秒，跨任务累计。图片页、刷新和媒体请求分别计数，重试同样受控。并发设置只决定同时传输的上限，不能提高请求频率。批次休息期间可取消、暂停，解析和搜索不占用下载名额。这些是本地保护参数，不是原站公布的安全阈值。
+[请求控制器](../../packages/pixishelf-job-executors/src/archive/provider-governor.ts)在单 Worker 内按来源共享请求间隔。常规请求间隔为 250～500 ms，SEARCH 请求之后间隔 3 秒。E-Hentai 下载阶段的图片页、刷新、媒体请求和重试以至少 750 ms 的间隔持续放行。并发设置决定同时处理的下载请求上限，解析和搜索走 `ARCHIVE_RESOLVE` 通道。等待请求许可时可取消或暂停。
 
 [E-Hentai Provider](../../packages/pixishelf-job-executors/src/archive/providers/e-hentai.ts)识别 HTTP 200 HTML 正文开头的临时 IP 封禁通知，按 `REMOTE_RATE_LIMITED` 暂停并显示预计恢复时间，期限无法识别时按 24 小时冷却，不保存响应正文。EH 的 HTTP 429／509 优先使用 Retry-After，缺省冷却 15 分钟。连续 5 次未解析出媒体地址时也暂停，冷却 30 分钟并提示检查页面；保留响应异常分类，不把它当作已确认的封禁。成功解析出地址即重置计数。
 
 [队列领取](../../packages/pixishelf-job-runtime/src/queue-repository.ts)跳过 `archive_provider_throttles.penaltyUntil` 尚未到期的同来源下载，发布、取消和其他来源不受影响。`archive.listTasks` 为等待冷却的下载返回 `providerCooldownUntil`。到期后排队项可再次领取；触发保护的任务保留检查点、处于暂停状态，仍需管理员继续。提前继续只会入队，不能绕过冷却。
 
-普通请求的间隔、批次和并发名额仅保存在进程内，许可随请求失败或媒体流结束／销毁释放。冷却截止时间写入数据库，控制器首次使用时加载，重启仍有效。Web 上传者识别与 Worker 不实时同步进程内状态；本设计面向单 Worker，不提供跨进程全局限速。旧 `nextRequestAt` 和 `archive_provider_request_leases` 不参与放行，无需迁移。
+普通请求的间隔和并发名额仅保存在进程内，许可随请求失败或媒体流结束／销毁释放。冷却截止时间写入数据库，控制器首次使用时加载，重启仍有效。Web 上传者识别与 Worker 不实时同步进程内状态；本设计面向单 Worker，不提供跨进程全局限速。旧 `nextRequestAt` 和 `archive_provider_request_leases` 不参与放行，无需迁移。
 
 ### Generation 与清理
 

@@ -47,15 +47,11 @@ export interface InMemoryArchiveProviderGovernorOptions {
 type ProviderState = {
   nextRequestAt: number
   nextDownloadAt: number
-  downloadRequests: number
   penaltyUntil: number
   downloads: Set<string>
 }
 
-// Page lookups, refreshes and media streams each consume a request, not one per image.
-const EH_DOWNLOAD_INTERVAL_MS = 1_500
-const EH_BATCH_REQUESTS = 100
-const EH_BATCH_REST_MS = 60_000
+const EH_DOWNLOAD_INTERVAL_MS = 750
 const MISSING_MEDIA_LIMIT = 5
 const MISSING_MEDIA_COOLDOWN_MS = 30 * 60_000
 
@@ -105,11 +101,14 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
     await this.loadPenalties()
     const state = this.stateFor(providerKey)
     const capacity = options.maxConcurrentDownloads ?? this.maxConcurrentDownloads
+    const isDownload = requestClass === 'DOWNLOAD'
+    const isEhDownload = isDownload && providerKey === 'e-hentai'
     while (true) {
       throwIfAborted(signal)
       const now = this.now().getTime()
+      const nextRequestAt = isEhDownload ? Math.max(state.nextRequestAt, state.nextDownloadAt) : state.nextRequestAt
       if (state.penaltyUntil > now) {
-        if (requestClass !== 'DOWNLOAD' && options.yieldOnPenalty) {
+        if (!isDownload && options.yieldOnPenalty) {
           throw new ArchiveExecutorError('REMOTE_RATE_LIMITED', '来源站点仍处于请求限流等待期', {
             recoverable: true,
             retryAfterMs: Math.max(1_000, state.penaltyUntil - now)
@@ -117,11 +116,9 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
         }
         // Longer delays overflow Node's timer and become a 1ms busy loop.
         await this.sleep(Math.min(state.penaltyUntil - now, 2_147_483_647), signal)
-      } else if (requestClass === 'DOWNLOAD' && state.nextDownloadAt > now) {
-        await this.sleep(state.nextDownloadAt - now, signal)
-      } else if (state.nextRequestAt > now) {
-        await this.sleep(state.nextRequestAt - now, signal)
-      } else if (requestClass === 'DOWNLOAD' && state.downloads.size >= capacity) {
+      } else if (nextRequestAt > now) {
+        await this.sleep(nextRequestAt - now, signal)
+      } else if (isDownload && state.downloads.size >= capacity) {
         await this.sleep(100, signal)
       } else {
         // No await between checking capacity and reserving the next request.
@@ -133,14 +130,8 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
             : this.minimumIntervalMs +
               Math.floor(this.random() * (this.maximumIntervalMs - this.minimumIntervalMs + 1)))
         const permit = { id: randomUUID(), providerKey, requestClass }
-        if (requestClass === 'DOWNLOAD') {
-          state.downloads.add(permit.id)
-          if (providerKey === 'e-hentai') {
-            state.downloadRequests += 1
-            state.nextDownloadAt =
-              now + (state.downloadRequests % EH_BATCH_REQUESTS === 0 ? EH_BATCH_REST_MS : EH_DOWNLOAD_INTERVAL_MS)
-          }
-        }
+        if (isDownload) state.downloads.add(permit.id)
+        if (isEhDownload) state.nextDownloadAt = now + EH_DOWNLOAD_INTERVAL_MS
         return permit
       }
     }
@@ -153,7 +144,7 @@ export class InMemoryArchiveProviderGovernor implements ArchiveProviderGovernor 
   private stateFor(providerKey: string) {
     let state = this.states.get(providerKey)
     if (!state) {
-      state = { nextRequestAt: 0, nextDownloadAt: 0, downloadRequests: 0, penaltyUntil: 0, downloads: new Set() }
+      state = { nextRequestAt: 0, nextDownloadAt: 0, penaltyUntil: 0, downloads: new Set() }
       this.states.set(providerKey, state)
     }
     return state
