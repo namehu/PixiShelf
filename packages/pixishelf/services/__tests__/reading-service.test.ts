@@ -15,7 +15,16 @@ const { lock, state, tx } = vi.hoisted(() => {
   }
   const tx = {
     $queryRaw: vi.fn().mockResolvedValue([]),
-    artwork: { findUnique: vi.fn().mockResolvedValue({ deletedAt: null, archiveLifecycleState: 'ACTIVE' }) },
+    artwork: {
+      findUnique: vi.fn(async () => ({
+        id: 10,
+        readingLayoutVersion: 3,
+        logicalMediaCount: state.total,
+        deletedAt: null,
+        archiveLifecycleState: 'ACTIVE'
+      }))
+    },
+    artworkDedupClaim: { findUnique: vi.fn(async (): Promise<{ role: string } | null> => null) },
     image: {
       findMany: vi.fn(async ({ where }: { where: { id?: { in: number[] } } }) =>
         state.images.filter((item) => !where.id || where.id.in.includes(item.id))
@@ -99,6 +108,14 @@ describe('position reading service', () => {
       where: { artworkId: 10, id: { in: [3] } },
       select: { id: true, path: true, mediaType: true, webpAnimationStatus: true }
     })
+  })
+  it('reads context without the artwork write lock and still rejects a claimed copy', async () => {
+    await getReadingContext('u', 10)
+    expect(lock).not.toHaveBeenCalled()
+    tx.artworkDedupClaim.findUnique.mockResolvedValueOnce({ role: 'KEEPER' })
+    await expect(getReadingContext('u', 10)).resolves.toMatchObject({ artworkId: 10 })
+    tx.artworkDedupClaim.findUnique.mockResolvedValueOnce({ role: 'COPY' })
+    await expect(getReadingContext('u', 10)).rejects.toMatchObject({ code: 'CONFLICT' })
   })
   it('90 percent is unfinished; reaching the final item completes and ordinary append remains complete', async () => {
     expect((await reportReading('u', input([view(89)]))).summary.status).toBe('IN_PROGRESS')

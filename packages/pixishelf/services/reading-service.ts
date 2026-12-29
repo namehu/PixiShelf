@@ -59,6 +59,22 @@ async function activeArtwork(tx: AppTransaction, artworkId: number) {
   }
   return locked
 }
+/** Reads share one snapshot instead of a row lock, so they neither wait for writers nor for a WAL flush. */
+async function readableArtwork(tx: AppTransaction, artworkId: number) {
+  const [artwork, claim] = await Promise.all([
+    tx.artwork.findUnique({
+      where: { id: artworkId, deletedAt: null, archiveLifecycleState: 'ACTIVE' },
+      select: { id: true, logicalMediaCount: true, readingLayoutVersion: true }
+    }),
+    tx.artworkDedupClaim.findUnique({ where: { artworkId }, select: { role: true } })
+  ])
+  if (!artwork) throw new TRPCError({ code: 'NOT_FOUND', message: 'Artwork not found' })
+  if (claim && claim.role !== 'KEEPER') {
+    throw new TRPCError({ code: 'CONFLICT', message: '作品正在维护，请稍后重试。' })
+  }
+  return artwork
+}
+const readSnapshot = { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }
 function assertReportOwner(userId: string, expectedUserId: string) {
   if (userId !== expectedUserId) throw new TRPCError({ code: 'FORBIDDEN', message: 'Reading session changed' })
 }
@@ -69,7 +85,7 @@ function assertLayout(artwork: LockedArtworkReading, expected: number) {
 }
 export async function getReadingContext(userId: string, artworkId: number): Promise<ReadingContextDto> {
   return prisma.$transaction(async (tx) => {
-    const artwork = await activeArtwork(tx, artworkId)
+    const artwork = await readableArtwork(tx, artworkId)
     const [layout, row] = await Promise.all([
       readArtworkReadingLayout(tx, artworkId),
       tx.artworkReadingProgress.findUnique({ where: { userId_artworkId: { userId, artworkId } } })
@@ -83,11 +99,11 @@ export async function getReadingContext(userId: string, artworkId: number): Prom
       summary: toDto(artwork, row),
       resume: resume ? { mediaId: resume.mediaId, index: resume.index } : null
     }
-  })
+  }, readSnapshot)
 }
 export async function getReaderInitialization(userId: string, artworkId: number): Promise<ReaderInitialization> {
   return prisma.$transaction(async (tx) => {
-    const artwork = await activeArtwork(tx, artworkId)
+    const artwork = await readableArtwork(tx, artworkId)
     const [{ title, index }, row] = await Promise.all([
       loadReaderIndex(tx, artworkId),
       tx.artworkReadingProgress.findUnique({ where: { userId_artworkId: { userId, artworkId } } })
@@ -103,7 +119,7 @@ export async function getReaderInitialization(userId: string, artworkId: number)
         resume: resume ? { mediaId: resume.mediaId, index: resume.index } : null
       }
     }
-  })
+  }, readSnapshot)
 }
 export async function reportReading(userId: string, input: ReadingReportInput): Promise<ReadingReportResult> {
   assertReportOwner(userId, input.expectedUserId)

@@ -68,7 +68,6 @@ import {
   useBackgroundJobEvents
 } from './use-background-dashboard'
 export interface BackgroundDashboardView {
-  counts: Record<JobStatus, number>
   queuedCount: number
   activeCount: number
   runningJob: JobDto | null

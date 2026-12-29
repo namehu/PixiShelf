@@ -93,8 +93,7 @@ suite('stable archive task aggregation in PostgreSQL', () => {
     await handoff(a)
     const after = await getJobDashboard(db!)
     expect(after.archiveUnfinishedCount).toBe(before.archiveUnfinishedCount)
-    expect(after.counts.COMPLETED).toBe(before.counts.COMPLETED)
-    expect(after.counts.PENDING).toBe(before.counts.PENDING)
+    expect(after.queuedCount).toBe(before.queuedCount)
     expect(after.lanes.map((lane) => lane.executionLane)).toEqual([
       'ARCHIVE_RESOLVE',
       'ARCHIVE_DOWNLOAD',

@@ -21,6 +21,7 @@ import {
 type JobQueryClient = Pick<Prisma.TransactionClient, 'systemJob' | 'workerInstance'>
 type JobDetailClient = JobQueryClient & Pick<Prisma.TransactionClient, 'image'>
 
+const UNFINISHED_JOB_STATUSES: JobStatus[] = ['PENDING', 'RUNNING', 'PAUSING', 'PAUSED', 'RETRY_WAIT', 'CANCELLING']
 const TERMINAL_JOB_STATUSES: JobStatus[] = ['COMPLETED', 'FAILED', 'CANCELLED', 'SKIPPED']
 const PIXIV_ENRICHMENT_TYPES = [
   'PIXIV_TAG_ENRICHMENT',
@@ -100,7 +101,7 @@ export async function getJobDashboard(
     measureArchiveReadPhase('dashboard.statusCounts', () =>
       database.systemJob.groupBy({
         by: ['status'],
-        where: dashboardVisibleWhere,
+        where: { ...dashboardVisibleWhere, status: { in: UNFINISHED_JOB_STATUSES } },
         _count: { _all: true }
       })
     ),
@@ -181,7 +182,8 @@ export async function getJobDashboard(
 
   return measureArchiveReadPhase('dashboard.serialize', () => {
     // 仅采用新鲜 worker 心跳，过期 presence 不会影响 READY/DRAINING 判定。
-    const counts = Object.fromEntries(JOB_STATUS_VALUES.map((status) => [status, 0])) as Record<JobStatus, number>
+    // 历史终态任务持续累积且界面不展示其总数，只统计未结束状态，避免每次扫描整张任务表。
+    const counts = createEmptyStatusCounts()
     for (const group of groups) counts[group.status] = group._count._all
     const runningJobs = running.map(toJobDto)
     const batchCounts = new Map<string, Record<JobStatus, number>>()
@@ -241,7 +243,6 @@ export async function getJobDashboard(
       }
     })
     return {
-      counts,
       queuedCount: counts.PENDING + counts.RETRY_WAIT,
       activeCount: counts.RUNNING + counts.PAUSING + counts.CANCELLING,
       archiveUnfinishedCount,

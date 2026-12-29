@@ -5,6 +5,9 @@ const independentQueries = new Set([
   'archive.listTasks',
   'job.backgroundDashboard',
   'archiveInbox.summary',
+  'archiveInbox.list',
+  'artwork.reader',
+  'reading.continueReading',
   'archiveSearch.catalogCounts'
 ])
 

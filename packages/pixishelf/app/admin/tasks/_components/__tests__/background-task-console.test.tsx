@@ -185,9 +185,7 @@ function createWorker(
 }
 
 function createDashboard(overrides: Partial<BackgroundDashboardView> = {}): BackgroundDashboardView {
-  const counts = Object.fromEntries(statuses.map((status) => [status, 0])) as Record<JobStatus, number>
   return {
-    counts,
     queuedCount: 0,
     activeCount: 0,
     runningJob: null,
@@ -382,7 +380,7 @@ describe('background task console', () => {
   )
 
   it('keeps normal completion counts out of the execution status row', () => {
-    const dashboard = createDashboard({ counts: { ...createDashboard().counts, COMPLETED: 8 }, queuedCount: 0 })
+    const dashboard = createDashboard({ queuedCount: 0 })
     render(
       <BackgroundTaskConsoleView
         dashboard={dashboard}

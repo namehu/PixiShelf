@@ -93,7 +93,13 @@ describe('getJobDashboard', () => {
     expect(archiveImport.count).toHaveBeenCalledWith({
       where: { publishedArtworkDeletedAt: null, status: { in: ['PENDING', 'RUNNING', 'PAUSED', 'CANCELLING'] } }
     })
-    expect(result.counts.SKIPPED).toBe(0)
+    expect(systemJob.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: { in: ['PENDING', 'RUNNING', 'PAUSING', 'PAUSED', 'RETRY_WAIT', 'CANCELLING'] }
+        })
+      })
+    )
     expect(result.runningJob).toBeNull()
     expect(result.workers[0]).toMatchObject({
       workerId: 'worker-1',
@@ -200,7 +206,6 @@ describe('getJobDashboard', () => {
 
     const result = await getJobDashboard({ systemJob, workerInstance, archiveImport } as never)
 
-    expect(result.counts.RUNNING).toBe(1)
     expect(result.activeCount).toBe(1)
     expect(result.queuedCount).toBe(0)
     expect(result.activeBatches).toEqual([
