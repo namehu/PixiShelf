@@ -199,9 +199,13 @@ describe('scroll driver', () => {
     for (let frame = 1; frame <= 60; frame++) {
       advance((frame * 1000) / 60)
       expect(visual() - previous).toBeCloseTo(50 / 60, 1)
+      // 整数位置也不能撤销合成层，否则会反复触发整层重绘。
+      expect(container.style.willChange).toBe('transform')
+      expect(container.style.transform).toMatch(/^translateY\(/)
       previous = visual()
     }
     unmount()
+    expect(container.style.willChange).toBe('')
     expect(container.style.transform).toBe('')
   })
   it('keeps 500 px/s continuous across 60 Hz frames without repeated item layout reads', () => {

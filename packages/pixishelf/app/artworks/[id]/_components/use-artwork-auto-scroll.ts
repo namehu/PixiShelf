@@ -163,7 +163,7 @@ export function useArtworkAutoScroll({
         state.wait()
         atEndSince = null
         position = window.scrollY
-        container.style.transform = ''
+        container.style.transform = 'translateY(0px)'
         frame = requestAnimationFrame(tick)
         return
       }
@@ -183,7 +183,7 @@ export function useArtworkAutoScroll({
           state.wait()
         }
         position = window.scrollY
-        container.style.transform = ''
+        container.style.transform = 'translateY(0px)'
         frame = requestAnimationFrame(tick)
         return
       }
@@ -220,17 +220,25 @@ export function useArtworkAutoScroll({
         )
         position = Math.min(end, waitingLine, position + (state.scrollSpeed * delta) / 1000)
         window.scrollTo({ top: position, behavior: 'instant' })
-        // 浏览器把滚动位置取整到 CSS 像素，低速时每几帧会停一帧；小数余量用位移补足，保证逐帧连续。
-        const remainder = Math.round((position - window.scrollY) * 100) / 100
-        container.style.transform = remainder ? `translateY(${-remainder}px)` : ''
+        // 浏览器会对滚动位置取整，低速时每几帧会停一帧；小数余量用位移补足，保证逐帧连续。
+        container.style.transform = `translateY(${(window.scrollY - position).toFixed(2)}px)`
       }
       frame = requestAnimationFrame(tick)
+    }
+    // 滚动期间固定使用独立合成层；否则每帧改变位移都会重新光栅化可见图片，手机上容易卡顿、露白。
+    const layer = containerRef.current
+    if (layer) {
+      layer.style.willChange = 'transform'
+      layer.style.transform = 'translateY(0px)'
     }
     frame = requestAnimationFrame(tick)
     return () => {
       // 调度取消不等于播放销毁：暂停/设置变更仍需保留当前帧。
       cancelAnimationFrame(frame)
-      if (containerRef.current) containerRef.current.style.transform = ''
+      if (layer) {
+        layer.style.willChange = ''
+        layer.style.transform = ''
+      }
     }
   }, [ready, active, containerRef, expand, expanded, images, revision])
 }
